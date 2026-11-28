@@ -5,8 +5,10 @@ import csv
 import io
 import os
 import pathlib
+import time
 from abc import ABC, abstractmethod
-from typing import Optional
+from contextlib import contextmanager
+from typing import Iterator, Optional
 from uuid import UUID
 
 import boto3
@@ -314,11 +316,10 @@ class LocalResultStore(ResultStore):
 
 # TODO: Stream uploads for databases that allow streaming (Redshift does not allow streaming)
 class S3ResultStore(ResultStore):
-    chunk_size = 1024 * 100
     bytes_in_a_mb = 1024 * 1024
     upload_size = 5 * bytes_in_a_mb  # S3 requires a minimum of a 5MB upload size per part
-    upload_limit_in_mb = 0.05
-    upload_chunk_limit = upload_limit_in_mb * bytes_in_a_mb / chunk_size
+    # Results whose CSV is larger than this are aborted and the AI is asked to filter the query
+    upload_limit_in_mb = 50
 
     def __init__(
         self,
@@ -335,6 +336,11 @@ class S3ResultStore(ResultStore):
         self.upload_id: Optional[str] = None
         self.multipart_upload = False
         self.etags: list = []
+        self.uploaded_bytes = 0
+        self.upload_seconds = 0.0
+        self.upload_calls = 0
+        self.metric_seconds = 0.0
+        self.failed_part_uploads = 0
         self.aws_s3_config = aws_s3_config
         self.prefix = self.aws_s3_config.prefix
         self.bucket_name = self.aws_s3_config.bucket_name
@@ -354,10 +360,37 @@ class S3ResultStore(ResultStore):
             aws_access_key_id=self.access_key_id,
             aws_secret_access_key=self.secret_access_key,
         )
+        self.reset_upload_state()
 
     @property
-    def current_file_size(self):
-        return self.chunk_counter * self.chunk_size / (1024 * 1024)
+    def upload_limit_bytes(self) -> int:
+        return int(self.upload_limit_in_mb * self.bytes_in_a_mb)
+
+    def reset_upload_state(self) -> None:
+        """Clear the per-query upload state, since a store can be reused for more than one query."""
+        self.upload_id = None
+        self.multipart_upload = False
+        self.etags = []
+        self.uploaded_bytes = 0
+        self.upload_seconds = 0.0
+        self.upload_calls = 0
+        self.metric_seconds = 0.0
+        self.failed_part_uploads = 0
+
+    @property
+    def next_part_size(self) -> int:
+        """Buffer size that triggers the next part; after a failed part, wait for another full part before retrying."""
+        return self.upload_size * (self.failed_part_uploads + 1)
+
+    @contextmanager
+    def _timed_upload(self) -> Iterator[None]:
+        """Add the time spent in an S3 call to this query's upload total."""
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            self.upload_seconds += time.perf_counter() - start
+            self.upload_calls += 1
 
     @staticmethod
     def get_default_prefix(client_uuid: UUID) -> str:
@@ -402,7 +435,9 @@ class S3ResultStore(ResultStore):
         callback_manager: Optional[CallbackManager] = None,
     ) -> sch.QueryResult:
         super().reset()
+        self.reset_upload_state()
         logger.info("Uploading result_uuid to S3: %s", str(file_info.result_uuid))
+        start = time.perf_counter()
 
         buffer = io.BytesIO()
         text_wrapper = io.TextIOWrapper(buffer, newline="", encoding="utf-8")
@@ -432,11 +467,17 @@ class S3ResultStore(ResultStore):
                     text_wrapper=text_wrapper,
                 )
 
-            # Flush the underlying buffer after writing
-            if self.counter > self.chunk_size:
-                logger.debug(f"Chunk counter at {self.chunk_counter}, reached chunk size of {self.chunk_size}")
-                self.counter = 0
+            # buffer.tell() trails the text wrapper by at most its small internal buffer, so this check is cheap
+            if self.uploaded_bytes + buffer.tell() > self.upload_limit_bytes:
+                self.abort_upload(s3_file_key=file_info.file_name)
+            if buffer.tell() >= self.next_part_size:
                 self.upload_chunk(s3_file_key=file_info.file_name, buffer=buffer, text_wrapper=text_wrapper)
+
+        text_wrapper.flush()
+        # Measured before the final upload, which rewinds the buffer
+        file_size_bytes = self.uploaded_bytes + buffer.tell()
+        if file_size_bytes > self.upload_limit_bytes:
+            self.abort_upload(s3_file_key=file_info.file_name)
 
         # Complete the multipart upload
         if self.multipart_upload:
@@ -450,6 +491,7 @@ class S3ResultStore(ResultStore):
                 preview_file_name=file_info.preview_file_name,
             )
         if self.counter == 1:
+            metric_start = time.perf_counter()
             self.get_metric_value(
                 small_model_info=small_model_info,
                 initial_prompt=initial_prompt,
@@ -457,11 +499,14 @@ class S3ResultStore(ResultStore):
                 buffer=buffer,
                 callback_manager=callback_manager,
             )
-        if self.current_file_size == 0:
-            file_size_est = f"<{round(self.chunk_size / (1024 * 1024), 2)}"
-        else:
-            file_size_est = round(self.current_file_size, 2)
-        logger.debug(f"Estimated file size is {file_size_est}MB")
+            self.metric_seconds = time.perf_counter() - metric_start
+        total_seconds = time.perf_counter() - start
+        logger.info(
+            f"Stored result {file_info.result_uuid} in S3: {self.total_row_counter} rows, "
+            f"{file_size_bytes / self.bytes_in_a_mb:.2f} MB, {total_seconds:.2f}s total "
+            f"(reading and writing rows {total_seconds - self.upload_seconds - self.metric_seconds:.2f}s, "
+            f"{self.upload_calls} S3 calls {self.upload_seconds:.2f}s, metric formatting {self.metric_seconds:.2f}s)"
+        )
         return self.create_query_result(
             sql_query=sql_query,
             file_info=file_info,
@@ -473,13 +518,14 @@ class S3ResultStore(ResultStore):
 
     def _upload_chunk(self, s3_file_key: str, part_number, buffer: io.BytesIO):
         buffer.seek(0)
-        response = self.s3_client.upload_part(
-            Bucket=self.bucket_name,
-            Key=s3_file_key,
-            PartNumber=part_number,
-            UploadId=self.upload_id,
-            Body=buffer.getvalue(),
-        )
+        with self._timed_upload():
+            response = self.s3_client.upload_part(
+                Bucket=self.bucket_name,
+                Key=s3_file_key,
+                PartNumber=part_number,
+                UploadId=self.upload_id,
+                Body=buffer.getvalue(),
+            )
         return response["ETag"]
 
     def upload_chunk(self, s3_file_key: str, buffer: io.BytesIO, text_wrapper: io.TextIOWrapper):
@@ -489,25 +535,32 @@ class S3ResultStore(ResultStore):
         if buffer.tell() >= self.upload_size:
             if not self.multipart_upload:
                 self.create_multipart_upload(s3_file_key=s3_file_key)
-            self.chunk_counter += 1
-            logger.debug(f"Chunk counter at {self.chunk_counter} and file size of {self.current_file_size}MB.")
-            if self.current_file_size > self.upload_chunk_limit:
-                # Not allowing uploads past 10 MB currently
-                self.abort_multipart_upload(s3_file_key=s3_file_key)
-            else:
-                try:
-                    etag = self._upload_chunk(s3_file_key=s3_file_key, part_number=len(self.etags) + 1, buffer=buffer)
-                    self.etags.append(etag)
-                    buffer.truncate(0)  # Reset the buffer for the next chunk
-                except Exception as e:
-                    logger.error("Error in upload to s3 in chunks %s", str(e))
-                    # Not raising error since this could also indicate it completed
+            part_size = buffer.tell()
+            try:
+                etag = self._upload_chunk(s3_file_key=s3_file_key, part_number=len(self.etags) + 1, buffer=buffer)
+                self.etags.append(etag)
+                self.uploaded_bytes += part_size
+                self.chunk_counter += 1
+                self.failed_part_uploads = 0
+                buffer.truncate(0)  # Reset the buffer for the next chunk
+            except Exception as e:
+                logger.error("Error in upload to s3 in chunks %s", str(e))
+                # Not raising: the data stays in the buffer and goes up with the next part. The upload rewound
+                # the buffer, so move back to the end or the next rows would overwrite the data not yet sent.
+                buffer.seek(0, io.SEEK_END)
+                self.failed_part_uploads += 1
+                return
+            logger.debug(
+                f"Uploaded part {self.chunk_counter}, "
+                f"{self.uploaded_bytes / self.bytes_in_a_mb:.2f} MB uploaded so far"
+            )
 
     def create_multipart_upload(self, s3_file_key: str):
         try:
-            multipart_upload = self.s3_client.create_multipart_upload(
-                Bucket=self.bucket_name, Key=s3_file_key, ContentType="text/csv"
-            )
+            with self._timed_upload():
+                multipart_upload = self.s3_client.create_multipart_upload(
+                    Bucket=self.bucket_name, Key=s3_file_key, ContentType="text/csv"
+                )
         except Exception as e:
             logger.error("Error in stream query results %s", str(e))
             raise e
@@ -521,12 +574,25 @@ class S3ResultStore(ResultStore):
             etag = self._upload_chunk(s3_file_key=s3_file_key, part_number=len(self.etags) + 1, buffer=buffer)
             self.etags.append(etag)
         # Complete the multipart upload
-        self.s3_client.complete_multipart_upload(
-            Bucket=self.bucket_name,
-            Key=s3_file_key,
-            UploadId=self.upload_id,
-            MultipartUpload={"Parts": [{"PartNumber": idx + 1, "ETag": etag} for idx, etag in enumerate(self.etags)]},
+        with self._timed_upload():
+            self.s3_client.complete_multipart_upload(
+                Bucket=self.bucket_name,
+                Key=s3_file_key,
+                UploadId=self.upload_id,
+                MultipartUpload={
+                    "Parts": [{"PartNumber": idx + 1, "ETag": etag} for idx, etag in enumerate(self.etags)]
+                },
+            )
+
+    def abort_upload(self, s3_file_key: str) -> None:
+        """Stop a result that is over the size limit; always raises AbortMultipartUpload."""
+        logger.warning(
+            f"Result is over the {self.upload_limit_in_mb} MB limit after {self.counter} rows, aborting the upload"
         )
+        if self.multipart_upload:
+            self.abort_multipart_upload(s3_file_key=s3_file_key)
+        self.aborted_upload = True
+        raise errors.AbortMultipartUpload(max_file_size=f"{self.upload_limit_in_mb} MB")
 
     def abort_multipart_upload(self, s3_file_key: str) -> None:
         self.aborted_upload = True
@@ -556,7 +622,8 @@ class S3ResultStore(ResultStore):
         buffer.seek(0)
         logger.info(f"Saving file preview, bucket: {s3_bucket_name}, file_name: {file_name}")
         try:
-            s3_client.upload_fileobj(buffer, s3_bucket_name, file_name)
+            with self._timed_upload():
+                s3_client.upload_fileobj(buffer, s3_bucket_name, file_name)
         except ClientError as e:
             logger.error("Error in save_preview %s", str(e))
             raise errors.InvalidClientCredentials
@@ -577,7 +644,8 @@ class S3ResultStore(ResultStore):
         buffer.seek(0)
         buffer_to_upload = copy.deepcopy(buffer)
         try:
-            self.s3_client.upload_fileobj(buffer_to_upload, self.bucket_name, s3_file_key)
+            with self._timed_upload():
+                self.s3_client.upload_fileobj(buffer_to_upload, self.bucket_name, s3_file_key)
         except ClientError as e:
             logger.error("Invalid client creds: %s", str(e))
             raise errors.InvalidClientCredentials
