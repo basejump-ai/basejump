@@ -40,10 +40,10 @@ def patch_boto3_client(s3_client):
     return mock.patch.object(manager.boto3, "client", return_value=s3_client)
 
 
-def patch_aioboto3_session(s3_client):
+def patch_aiobotocore_session(s3_client):
     session = mock.MagicMock()
-    session.client.return_value.__aenter__.return_value = s3_client
-    return mock.patch.object(manager.aioboto3, "Session", return_value=session)
+    session.create_client.return_value.__aenter__.return_value = s3_client
+    return mock.patch.object(manager, "get_session", return_value=session)
 
 
 # Local streaming
@@ -190,7 +190,7 @@ def test_s3_delete_bad_path_raises_delete_error():
 def test_s3_adelete_success_returns_response():
     s3_client = mock.Mock()
     s3_client.delete_object = mock.AsyncMock(return_value={"DeleteMarker": False})
-    with patch_aioboto3_session(s3_client):
+    with patch_aiobotocore_session(s3_client):
         assert asyncio.run(s3_manager().adelete_result()) == {"DeleteMarker": False}
     s3_client.delete_object.assert_awaited_once_with(Bucket="my-bucket", Key="prefix/result.csv")
 
@@ -198,7 +198,7 @@ def test_s3_adelete_success_returns_response():
 def test_s3_adelete_missing_object_is_success():
     s3_client = mock.Mock()
     s3_client.delete_object = mock.AsyncMock(side_effect=client_error("NoSuchKey", operation="DeleteObject"))
-    with patch_aioboto3_session(s3_client):
+    with patch_aiobotocore_session(s3_client):
         assert asyncio.run(s3_manager().adelete_result()) is None
 
 
@@ -206,7 +206,7 @@ def test_s3_adelete_other_error_raises_delete_error():
     s3_client = mock.Mock()
     error = client_error("AccessDenied", operation="DeleteObject")
     s3_client.delete_object = mock.AsyncMock(side_effect=error)
-    with patch_aioboto3_session(s3_client):
+    with patch_aiobotocore_session(s3_client):
         with pytest.raises(errors.ResultDeleteError) as exc_info:
             asyncio.run(s3_manager().adelete_result())
     assert exc_info.value.__cause__ is error
@@ -425,10 +425,9 @@ def test_s3_delete_uses_config_credentials():
 def test_s3_adelete_uses_config_credentials():
     s3_client = mock.Mock()
     s3_client.delete_object = mock.AsyncMock(return_value={})
-    with patch_aioboto3_session(s3_client) as session_factory:
+    with patch_aiobotocore_session(s3_client) as session_factory:
         asyncio.run(s3_manager_with_keys().adelete_result())
-    session_factory.assert_called_once_with(**CONFIG_KEYS)
-    session_factory.return_value.client.assert_called_once_with("s3")
+    session_factory.return_value.create_client.assert_called_once_with("s3", **CONFIG_KEYS)
 
 
 def test_s3_aget_result_uses_config_credentials(monkeypatch):
@@ -439,13 +438,17 @@ def test_s3_aget_result_uses_config_credentials(monkeypatch):
     s3_client = mock.Mock()
     s3_client.head_object = mock.AsyncMock(return_value={"ContentLength": 8})
 
-    async def download_fileobj(bucket, key, buffer):
-        buffer.write(b"a,b\n1,2\n")
+    body = mock.MagicMock()
+    body.__aenter__.return_value = body
 
-    s3_client.download_fileobj = download_fileobj
-    with patch_aioboto3_session(s3_client) as session_factory:
+    async def iter_chunks(chunk_size):
+        yield b"a,b\n1,2\n"
+
+    body.iter_chunks = iter_chunks
+    s3_client.get_object = mock.AsyncMock(return_value={"Body": body})
+    with patch_aiobotocore_session(s3_client) as session_factory:
         df = asyncio.run(s3_manager_with_keys().aget_result())
-    session_factory.assert_called_once_with(**CONFIG_KEYS)
+    session_factory.return_value.create_client.assert_called_once_with("s3", **CONFIG_KEYS)
     s3_client.head_object.assert_awaited_once_with(Bucket="my-bucket", Key="prefix/result.csv")
     assert df.to_dict("list") == {"a": [1], "b": [2]}
 
@@ -459,9 +462,9 @@ def test_s3_clients_without_keys_use_default_credential_chain(access_key, secret
     client_factory.assert_called_once_with("s3", **expected)
     s3_client = mock.Mock()
     s3_client.delete_object = mock.AsyncMock(return_value={})
-    with patch_aioboto3_session(s3_client) as session_factory:
+    with patch_aiobotocore_session(s3_client) as session_factory:
         asyncio.run(result_manager.adelete_result())
-    session_factory.assert_called_once_with(**expected)
+    session_factory.return_value.create_client.assert_called_once_with("s3", **expected)
 
 
 def test_s3_stream_closes_body_when_consumer_stops_early():
