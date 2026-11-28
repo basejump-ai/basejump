@@ -23,6 +23,33 @@ from basejump.core.models.ai.catalog import AICatalog
 logger = set_logging(handler_option="stream", name=__name__)
 
 
+# The DB_INDEX_UPDATE_STATUS_KEY field of the vector_uuid hash flags a database whose vector index may be missing
+# tables because writing to it failed. It holds ERROR_UPDATING_DB_INDEX while flagged and is absent otherwise, so a
+# database that never had a failed update reads as healthy.
+async def mark_index_update_failed(redis_client_async: RedisAsync, vector_uuid: uuid.UUID) -> None:
+    await redis_client_async.hset(  # type: ignore
+        str(vector_uuid),
+        enums.RedisHashKeys.DB_INDEX_UPDATE_STATUS_KEY.value,
+        enums.RedisValues.ERROR_UPDATING_DB_INDEX.value,
+    )
+
+
+async def clear_index_update_failed(redis_client_async: RedisAsync, vector_uuid: uuid.UUID) -> None:
+    await redis_client_async.hdel(  # type: ignore
+        str(vector_uuid), enums.RedisHashKeys.DB_INDEX_UPDATE_STATUS_KEY.value
+    )
+
+
+async def index_update_failed(redis_client_async: RedisAsync, vector_uuid: uuid.UUID) -> bool:
+    """Whether the last write to the database's vector index failed and no write since has succeeded"""
+    status = await redis_client_async.hget(  # type: ignore
+        str(vector_uuid), enums.RedisHashKeys.DB_INDEX_UPDATE_STATUS_KEY.value
+    )
+    if isinstance(status, bytes):
+        status = status.decode("utf-8")
+    return status == enums.RedisValues.ERROR_UPDATING_DB_INDEX.value
+
+
 class DBTableIndexer:
     """Index SQL table information from the database"""
 
@@ -137,13 +164,11 @@ class DBTableIndexer:
             logger.error("Error in _update_index %s", str(e))
             update_nodes_error = True
         if update_nodes_error:
-            # TODO: This seems backwards, the hash key should likely be provided first
-            await redis_client_async.hset(  # type: ignore
-                str(self.vector_uuid),
-                enums.RedisHashKeys.DB_INDEX_UPDATE_STATUS_KEY.value,
-                enums.RedisValues.ERROR_UPDATING_DB_INDEX.value,
-            )
+            await mark_index_update_failed(redis_client_async=redis_client_async, vector_uuid=self.vector_uuid)
             raise Exception("Error when updating Redis index")
+        # Cleared only after every node is written, so an index being rebuilt after a failure reads as broken until
+        # the rebuild is complete
+        await clear_index_update_failed(redis_client_async=redis_client_async, vector_uuid=self.vector_uuid)
 
 
 async def index_db(
@@ -263,6 +288,12 @@ async def reindex_db(
             await index_db_tables.create_index(tables=tables, redis_client_async=redis_client_async)
     except Exception as e:
         logger.error("Error reindexing database: %s", str(e))
+        # A reindex runs because the index is broken or missing, so a failed one leaves it flagged for another try.
+        # Flagging is best effort so that the reindex error, not a Redis error, is what the caller sees.
+        try:
+            await mark_index_update_failed(redis_client_async=redis_client_async, vector_uuid=vector_uuid)
+        except Exception as mark_error:
+            logger.warning(f"Could not flag the index for vector {vector_uuid} as broken: {mark_error}")
         raise
     finally:
         await session.close()
