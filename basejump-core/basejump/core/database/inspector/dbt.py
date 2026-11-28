@@ -2,7 +2,8 @@
 
 dbt describes the tables but does not hold them, so the warehouse's own inspector stays the authority on which
 tables and columns exist and which the connection may read. This inspector asks it for those and adds what dbt
-knows: descriptions, column types, foreign keys, primary keys and accepted values. Anything dbt does not know comes
+knows: descriptions, foreign keys, primary keys and accepted values, and a column's type when the warehouse
+reports none. Anything dbt does not know comes
 from the warehouse inspector unchanged.
 """
 
@@ -24,6 +25,7 @@ class DbtInspector(BaseInspector):
         project: DbtProject,
         database_name: Optional[str] = None,
         schemas: Optional[list[str]] = None,
+        table_names_cache: Optional[dict[str, dict[str, str]]] = None,
     ):
         """
         Parameters
@@ -38,12 +40,16 @@ class DbtInspector(BaseInspector):
         schemas
             The rendered schema names configured on the connection. Foreign keys refer to these spellings, so that
             they match the schemas Basejump stores tables under.
+        table_names_cache
+            Where the table names of each schema are kept once listed. An inspector lasts for one connection, so
+            passing the same dictionary to each one lists a schema once for a whole indexing run instead of once
+            for every table with a foreign key.
         """
         self.warehouse_inspector = warehouse_inspector
         self.project = project
         self.database_name = database_name
         self.schemas = schemas or []
-        self._table_names: dict[str, dict[str, str]] = {}
+        self._table_names: dict[str, dict[str, str]] = table_names_cache if table_names_cache is not None else {}
         self._columns: dict[tuple[Optional[str], str], list[dict]] = {}
 
     @property
@@ -143,7 +149,10 @@ class DbtInspector(BaseInspector):
                 description = dbt_column.basejump_description()
                 if description:
                     column["comment"] = description
-                if dbt_column.data_type:
+                # The warehouse's type is the one queries run against, and the WHERE clause check reads it to
+                # decide which columns hold text, so dbt's type is used only when the warehouse reports none
+                warehouse_type = column.get("type")
+                if dbt_column.data_type and (warehouse_type is None or isinstance(warehouse_type, sa.types.NullType)):
                     column["type"] = dbt_column.data_type
             columns.append(column)
         return columns

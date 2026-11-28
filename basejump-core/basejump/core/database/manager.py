@@ -38,6 +38,8 @@ class TableManager:
         """
         self.conn_params = conn_params
         self.dbt_project = dbt_project
+        # Shared by the DbtInspector of every connection, so each schema's tables are listed once
+        self._dbt_table_names: dict[str, dict[str, str]] = {}
         self.db_type = conn_params.database_type
         self.schemas = schemas or conn_params.schemas
         self.include_default_schema = conn_params.include_default_schema
@@ -120,6 +122,7 @@ class TableManager:
             project=self.dbt_project,
             database_name=self.conn_params.database_name,
             schemas=rendered_schemas,
+            table_names_cache=self._dbt_table_names,
         )
 
     def get_tables_names(self, inspector_callable: Callable, schema: sch.DBSchema) -> list[sch.SQLTable]:

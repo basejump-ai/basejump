@@ -1,17 +1,20 @@
 """CRUD functions for the dbt metadata of a database, which make a database's metadata source dbt"""
 
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from basejump.core.common.config.logconfig import set_logging
 from basejump.core.database import utils as db_utils
 from basejump.core.database.crud import crud_table
 from basejump.core.database.dbt.project import DbtProject, DbtRelation
 from basejump.core.database.manager import TableManager
+from basejump.core.models import errors
 from basejump.core.models import schemas as sch
 from basejump.core.models.models import (
+    DBParams,
     DBTableColumns,
     DBTables,
     DbtProjectInfo,
@@ -23,24 +26,44 @@ logger = set_logging(handler_option="stream", name=__name__)
 # Stored in their own columns instead of in details
 CODE_FIELDS = {"raw_code", "compiled_code"}
 KEY_FIELDS = {"unique_id", "resource_type", "database", "schema_name", "identifier"}
+# The first key of the advisory locks that make the uploads for one database run one at a time. The second key is
+# the database ID. Any number works, as long as nothing else in Basejump locks with the same one.
+DBT_UPLOAD_LOCK_NAMESPACE = 27_673_084
+
+
+def strip_nul(value: Any) -> Any:
+    """Remove the NUL characters from a string, or from every string in a dict or list.
+
+    Postgres can't store NUL in text or JSONB values and rejects the whole statement, so a single stray NUL in a
+    description or in a model's code would otherwise fail the upload of the whole project.
+    """
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, dict):
+        return {strip_nul(key): strip_nul(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [strip_nul(item) for item in value]
+    return value
 
 
 def relation_to_row(client_id: int, db_id: int, relation: DbtRelation) -> DbtRelationInfo:
     return DbtRelationInfo(
         client_id=client_id,
         db_id=db_id,
-        unique_id=relation.unique_id,
-        resource_type=relation.resource_type,
-        database_name=relation.database,
-        schema_name=relation.schema_name,
-        identifier=relation.identifier,
-        raw_code=relation.raw_code,
-        compiled_code=relation.compiled_code,
-        details=relation.model_dump(mode="json", exclude=CODE_FIELDS | KEY_FIELDS),
+        unique_id=strip_nul(relation.unique_id),
+        resource_type=strip_nul(relation.resource_type),
+        database_name=strip_nul(relation.database),
+        schema_name=strip_nul(relation.schema_name),
+        identifier=strip_nul(relation.identifier),
+        raw_code=strip_nul(relation.raw_code),
+        compiled_code=strip_nul(relation.compiled_code),
+        details=strip_nul(relation.model_dump(mode="json", exclude=CODE_FIELDS | KEY_FIELDS)),
     )
 
 
 def row_to_relation(row: DbtRelationInfo, include_code: bool = True) -> DbtRelation:
+    """Rebuild a relation from its row. Without include_code the code columns are not read, so the row may have
+    been loaded without them (see WITHOUT_CODE)."""
     return DbtRelation(
         **row.details,
         unique_id=row.unique_id,
@@ -53,30 +76,65 @@ def row_to_relation(row: DbtRelationInfo, include_code: bool = True) -> DbtRelat
     )
 
 
-async def save_dbt_project(db: AsyncSession, client_id: int, db_id: int, project: DbtProject) -> DbtProjectInfo:
-    """Make dbt the metadata source of a database, replacing any dbt metadata stored for it before.
+# Loader options that leave the code columns out of a query. The code of a large project is many megabytes, and
+# most readers only need the metadata.
+WITHOUT_CODE = (
+    defer(DbtRelationInfo.raw_code, raiseload=True),
+    defer(DbtRelationInfo.compiled_code, raiseload=True),
+)
 
-    The tables already indexed keep their metadata until the database is indexed again, or until
-    apply_dbt_project_to_tables updates them.
+
+async def _check_database_and_lock(db: AsyncSession, client_id: int, db_id: int) -> None:
+    """Check that the database belongs to the client, then make this transaction the only one storing dbt metadata
+    for the database until it ends.
+
+    The dbt tables refer to a database by its ID alone, so without the check dbt metadata could be stored under one
+    client for a database of another client.
     """
+    result = await db.execute(select(DBParams.client_id).where(DBParams.db_id == db_id))
+    owner_ids = result.scalars().all()
+    if list(owner_ids) != [client_id]:
+        raise errors.NotFoundError(f"Database {db_id} does not exist for client {client_id}")
+    # Replacing the metadata is a delete followed by inserts. Two transactions doing that at once don't see each
+    # other's new rows, so the second one to insert would fail on the primary key. The lock is released when the
+    # transaction commits or rolls back. Only Postgres has it: SQLite allows one writer at a time anyway.
+    if db.get_bind().dialect.name == "postgresql":
+        await db.execute(select(func.pg_advisory_xact_lock(DBT_UPLOAD_LOCK_NAMESPACE, db_id)))
+
+
+async def _store_dbt_project(db: AsyncSession, client_id: int, db_id: int, project: DbtProject) -> DbtProjectInfo:
+    """Replace the dbt metadata stored for a database, without committing."""
     await db.execute(delete(DbtRelationInfo).where(DbtRelationInfo.db_id == db_id))
     await db.execute(delete(DbtProjectInfo).where(DbtProjectInfo.db_id == db_id))
     project_info = DbtProjectInfo(
         client_id=client_id,
         db_id=db_id,
-        project_name=project.project_name,
-        dbt_version=project.dbt_version,
+        project_name=strip_nul(project.project_name),
+        dbt_version=strip_nul(project.dbt_version),
         manifest_schema_version=project.manifest_schema_version,
-        adapter_type=project.adapter_type,
-        generated_at=project.generated_at,
-        invocation_id=project.invocation_id,
+        adapter_type=strip_nul(project.adapter_type),
+        generated_at=strip_nul(project.generated_at),
+        invocation_id=strip_nul(project.invocation_id),
         has_catalog=project.has_catalog,
-        stats=project.stats,
+        stats=strip_nul(project.stats),
     )
     db.add(project_info)
     db.add_all(
         [relation_to_row(client_id=client_id, db_id=db_id, relation=relation) for relation in project.relations]
     )
+    # Sends the rows now, so a row the database rejects fails here instead of at a later commit
+    await db.flush()
+    return project_info
+
+
+async def save_dbt_project(db: AsyncSession, client_id: int, db_id: int, project: DbtProject) -> DbtProjectInfo:
+    """Make dbt the metadata source of a database, replacing any dbt metadata stored for it before.
+
+    The tables already indexed keep their metadata until the database is indexed again, or until
+    apply_dbt_project_to_tables updates them. Raises NotFoundError when the database isn't one of the client's.
+    """
+    await _check_database_and_lock(db=db, client_id=client_id, db_id=db_id)
+    project_info = await _store_dbt_project(db=db, client_id=client_id, db_id=db_id, project=project)
     await db.commit()
     logger.info(f"Saved the dbt metadata of {len(project.relations)} relations for database {db_id}")
     return project_info
@@ -104,7 +162,10 @@ async def get_dbt_project(db: AsyncSession, db_id: int, include_code: bool = Fal
     project_info = await get_dbt_project_info(db=db, db_id=db_id)
     if project_info is None:
         return None
-    result = await db.execute(select(DbtRelationInfo).filter_by(db_id=db_id).order_by(DbtRelationInfo.unique_id))
+    stmt = select(DbtRelationInfo).filter_by(db_id=db_id).order_by(DbtRelationInfo.unique_id)
+    if not include_code:
+        stmt = stmt.options(*WITHOUT_CODE)
+    result = await db.execute(stmt)
     relations = [row_to_relation(row, include_code=include_code) for row in result.scalars().all()]
     return DbtProject(
         project_name=project_info.project_name,
@@ -141,6 +202,21 @@ def _replaceable(current, previous) -> bool:
     return not current or current == "None" or (previous is not None and current == previous)
 
 
+def _merge_dbt_value(current, new, previous, has_new: bool):
+    """The value to store, given what is stored, what dbt has now and what dbt had at the previous upload.
+
+    A new dbt value replaces a stored one that is replaceable. When dbt no longer has a value, the stored one is
+    cleared only if it is still exactly what the previous dbt metadata set: otherwise a description or a list of
+    accepted values that was deleted in dbt would stay in Basejump forever. A stored value that differs from the
+    previous dbt value was edited in Basejump (or its origin is unknown) and is kept.
+    """
+    if has_new:
+        return new if _replaceable(current, previous) else current
+    if current and previous is not None and current == previous:
+        return None
+    return current
+
+
 async def apply_dbt_project_to_tables(
     db: AsyncSession,
     db_id: int,
@@ -152,10 +228,33 @@ async def apply_dbt_project_to_tables(
     """Update the tables already indexed for a database with new dbt metadata, without contacting the warehouse.
 
     Only values that are empty, or that still hold what previous_project set, are replaced, so edits made in
-    Basejump since the last dbt upload are kept. Returns the tables that changed, which then need to be indexed
-    again (reindex_db does this from the stored tables). Columns and tables dbt describes but the database doesn't
-    have are not added: indexing the database again adds new tables.
+    Basejump since the last dbt upload are kept. A description or a list of accepted values that still holds what
+    previous_project set is cleared when the new project no longer has it. Returns the tables that changed, which
+    then need to be indexed again (reindex_db does this from the stored tables). Columns and tables dbt describes
+    but the database doesn't have are not added: indexing the database again adds new tables.
     """
+    changed = await _apply_dbt_project_to_tables(
+        db=db,
+        db_id=db_id,
+        project=project,
+        schemas=schemas,
+        previous_project=previous_project,
+        database_name=database_name,
+    )
+    await db.commit()
+    logger.info(f"Updated {len(changed)} indexed tables of database {db_id} with dbt metadata")
+    return changed
+
+
+async def _apply_dbt_project_to_tables(
+    db: AsyncSession,
+    db_id: int,
+    project: DbtProject,
+    schemas: list[sch.DBSchema],
+    previous_project: Optional[DbtProject] = None,
+    database_name: Optional[str] = None,
+) -> list[DBTables]:
+    """apply_dbt_project_to_tables without the commit, so it can share a transaction with storing the project."""
     db_tables = await crud_table.get_tables_using_db_id(db=db, db_id=db_id, get_columns=True)
     by_rendered_name: dict[str, DBTables] = {}
     rendered_names: dict[int, tuple[str, str]] = {}
@@ -194,9 +293,15 @@ async def apply_dbt_project_to_tables(
         )
         table_changed = False
         description = relation.basejump_description()
-        if description and _replaceable(db_table.context, previous.basejump_description() if previous else None):
-            table_changed |= db_table.context != description
-            db_table.context = description
+        context = _merge_dbt_value(
+            current=db_table.context,
+            new=description,
+            previous=previous.basejump_description() if previous else None,
+            has_new=bool(description),
+        )
+        if context != db_table.context:
+            table_changed = True
+            db_table.context = context
         primary_keys = [
             column.column_name for name in relation.primary_key if (column := find_column(db_table, name)) is not None
         ]
@@ -207,19 +312,30 @@ async def apply_dbt_project_to_tables(
         for db_column in db_table.columns:
             dbt_column = relation.get_column(db_column.column_name)
             previous_column = previous.get_column(db_column.column_name) if previous else None
+            # A column dbt no longer lists has no dbt description or accepted values, the same as one it lists
+            # without them, so what the previous metadata set for it is cleared as well
+            column_description = dbt_column.basejump_description() if dbt_column else None
+            merged_description = _merge_dbt_value(
+                current=db_column.description,
+                new=column_description,
+                previous=previous_column.basejump_description() if previous_column else None,
+                has_new=bool(column_description),
+            )
+            if merged_description != db_column.description:
+                table_changed = True
+                db_column.description = merged_description
+            accepted_values = dbt_column.accepted_values if dbt_column else None
+            merged_values = _merge_dbt_value(
+                current=db_column.distinct_values,
+                new=list(accepted_values) if accepted_values is not None else None,
+                previous=previous_column.accepted_values if previous_column else None,
+                has_new=accepted_values is not None,
+            )
+            if merged_values != db_column.distinct_values:
+                table_changed = True
+                db_column.distinct_values = merged_values
             if dbt_column is None:
                 continue
-            column_description = dbt_column.basejump_description()
-            if column_description and _replaceable(
-                db_column.description, previous_column.basejump_description() if previous_column else None
-            ):
-                table_changed |= db_column.description != column_description
-                db_column.description = column_description
-            if dbt_column.accepted_values is not None and _replaceable(
-                db_column.distinct_values, previous_column.accepted_values if previous_column else None
-            ):
-                table_changed |= db_column.distinct_values != dbt_column.accepted_values
-                db_column.distinct_values = list(dbt_column.accepted_values)
             if dbt_column.primary_key and not db_column.primary_key:
                 table_changed = True
                 db_column.primary_key = True
@@ -232,8 +348,6 @@ async def apply_dbt_project_to_tables(
                 db_column.foreign_key_column_name = target_column.column_name
         if table_changed:
             changed.append(db_table)
-    await db.commit()
-    logger.info(f"Updated {len(changed)} indexed tables of database {db_id} with dbt metadata")
     return changed
 
 
@@ -246,23 +360,44 @@ async def replace_dbt_project(
     database_name: Optional[str] = None,
 ) -> list[DBTables]:
     """Store new dbt metadata for a database and apply it to the tables already indexed (see
-    apply_dbt_project_to_tables). Returns the tables that changed."""
-    previous_project = await get_dbt_project(db=db, db_id=db_id)
-    await save_dbt_project(db=db, client_id=client_id, db_id=db_id, project=project)
-    return await apply_dbt_project_to_tables(
-        db=db,
-        db_id=db_id,
-        project=project,
-        schemas=schemas,
-        previous_project=previous_project,
-        database_name=database_name,
+    apply_dbt_project_to_tables). Returns the tables that changed.
+
+    Both happen in one transaction. If the metadata were stored and the tables then failed to update, the next
+    upload would compare the tables with metadata they never received, take the values the older metadata set for
+    edits made in Basejump, and never update them. Raises NotFoundError when the database isn't one of the client's.
+    """
+    try:
+        # The lock comes before reading the previous metadata, so it is what the upload before this one stored
+        await _check_database_and_lock(db=db, client_id=client_id, db_id=db_id)
+        previous_project = await get_dbt_project(db=db, db_id=db_id)
+        await _store_dbt_project(db=db, client_id=client_id, db_id=db_id, project=project)
+        changed = await _apply_dbt_project_to_tables(
+            db=db,
+            db_id=db_id,
+            project=project,
+            schemas=schemas,
+            previous_project=previous_project,
+            database_name=database_name,
+        )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
+    logger.info(
+        f"Saved the dbt metadata of {len(project.relations)} relations for database {db_id} and updated "
+        f"{len(changed)} indexed tables with it"
     )
+    return changed
 
 
 async def get_dbt_relations(db: AsyncSession, db_id: int, unique_ids: list[str]) -> list[DbtRelation]:
     """The stored relations with the given unique IDs, without their code."""
     if not unique_ids:
         return []
-    stmt = select(DbtRelationInfo).where(DbtRelationInfo.db_id == db_id, DbtRelationInfo.unique_id.in_(unique_ids))
+    stmt = (
+        select(DbtRelationInfo)
+        .where(DbtRelationInfo.db_id == db_id, DbtRelationInfo.unique_id.in_(unique_ids))
+        .options(*WITHOUT_CODE)
+    )
     result = await db.execute(stmt)
     return [row_to_relation(row, include_code=False) for row in result.scalars().all()]

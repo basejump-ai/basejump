@@ -8,6 +8,10 @@ database itself.
 Each client reads these tables through views in its own schema (connect12.dbt_project for client 12), which the
 application creates only when a client is created, so this revision also creates them for the clients that exist.
 
+The application can also create every table its models define that the database lacks, and the views of a new client
+with them, so on a database where the new code ran before this revision some of these tables and views are already
+there. This revision creates only what is missing and then runs as usual, giving the other clients their views.
+
 Revision ID: 27c6730b6a84
 Revises: 51db0d589e76
 Create Date: 2026-11-28 12:00:00.000000
@@ -41,7 +45,7 @@ def client_views_sql(create: bool) -> str:
         # Built with quote_ident and || rather than format(), since alembic doubles % signs in offline mode
         if create:
             statements.append(
-                "EXECUTE 'CREATE VIEW ' || quote_ident(client_schema) || '."
+                "EXECUTE 'CREATE OR REPLACE VIEW ' || quote_ident(client_schema) || '."
                 + table
                 + " WITH (security_invoker=TRUE) AS SELECT * FROM connect."
                 + table
@@ -83,6 +87,7 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["db_id"], ["connect.database.db_id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("client_id", "db_id"),
         schema="connect",
+        if_not_exists=True,
     )
     op.create_table(
         "dbt_relation",
@@ -101,6 +106,7 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["db_id"], ["connect.database.db_id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("client_id", "db_id", "unique_id"),
         schema="connect",
+        if_not_exists=True,
     )
     op.execute(client_views_sql(create=True))
 

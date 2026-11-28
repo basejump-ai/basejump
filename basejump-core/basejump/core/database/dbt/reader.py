@@ -52,6 +52,7 @@ _REF_PATTERN = re.compile(
     r"""^\s*ref\(\s*(['"])(?P<first>[^'"]+)\1\s*(?:,\s*(['"])(?P<second>[^'"]+)\3\s*)?.*\)\s*$"""
 )
 _SOURCE_PATTERN = re.compile(r"""^\s*source\(\s*(['"])(?P<source>[^'"]+)\1\s*,\s*(['"])(?P<table>[^'"]+)\3\s*\)\s*$""")
+_SOURCE_CALL = re.compile(r"""source\(\s*['"][^'"]+['"]\s*,\s*['"][^'"]+['"]\s*\)""")
 _LEGACY_FK_EXPRESSION = re.compile(r"^\s*(?P<relation>[^()]+?)\s*\(\s*(?P<columns>[^()]+)\)\s*$")
 _IDENTIFIER_QUOTES = "\"`[]'"
 
@@ -417,6 +418,27 @@ class _ProjectBuilder:
                 if entry.get("resource_type") == "test":
                     yield entry
 
+    def _tested_relation(self, test: dict) -> Optional[DbtRelation]:
+        """The relation a generic test is declared on.
+
+        dbt names it in attached_node, except for a test on a source, where attached_node is empty and the source
+        is the test's dependency. A relationships test on a source also depends on the relation it refers to, so
+        the source is told apart by the test's model argument, which contains source('name', 'table').
+        """
+        attached_node = test.get("attached_node")
+        if attached_node:
+            return self.relations.get(attached_node)
+        dependencies = [
+            dependency
+            for dependency in (test.get("depends_on") or {}).get("nodes") or []
+            if dependency in self.sources
+        ]
+        if len(dependencies) > 1:
+            source_call = _SOURCE_CALL.search(str(_test_kwargs(test).get("model") or ""))
+            resolved = self.resolve_reference(source_call.group(0)) if source_call else None
+            dependencies = [resolved] if resolved in dependencies else []
+        return self.relations.get(dependencies[0]) if len(dependencies) == 1 else None
+
     def _apply_tests(self) -> None:
         accepted: dict[tuple[str, str], list[list[str]]] = defaultdict(list)
         for test in self._iter_tests():
@@ -424,7 +446,7 @@ class _ProjectBuilder:
             if not test_metadata:
                 self.stats["skipped_singular_tests"] += 1
                 continue
-            relation = self.relations.get(test.get("attached_node") or "")
+            relation = self._tested_relation(test)
             if relation is None:
                 self.stats["skipped_tests_without_a_table"] += 1
                 continue

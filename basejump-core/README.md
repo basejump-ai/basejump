@@ -60,7 +60,8 @@ stores new artifacts and updates the stored tables without overwriting edits mad
 afterwards. To inspect tables without storing anything, pass `dbt_project=project` to `TableManager`.
 
 For a database whose metadata source is dbt, the agent also gets a tool that reads a table's dbt code (the compiled
-and the Jinja SQL, file path, materialization and upstream tables), limited to the tables the connection can query.
+and the Jinja SQL, file path, materialization and upstream tables). It only answers for tables the connection can
+query, but the code is shown as dbt has it, so it can name upstream tables and columns the connection can't query.
 Manifests with schema v12 (dbt 1.8 and later) are supported.
 
 ### Try Basejump Cloud

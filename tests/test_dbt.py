@@ -423,6 +423,57 @@ def test_relationships_to_itself_and_to_a_missing_table():
     assert project.stats["skipped_relationships_tests_without_a_table"] == 1
 
 
+def test_tests_on_sources_are_mapped():
+    """dbt leaves attached_node empty for a test on a source: the source is the test's dependency."""
+
+    def source(table, columns):
+        return {
+            "unique_id": f"source.proj.crm.{table}",
+            "resource_type": "source",
+            "source_name": "crm",
+            "name": table,
+            "identifier": table,
+            "package_name": "proj",
+            "database": "DB",
+            "schema": "RAW",
+            "columns": {column: {"name": column} for column in columns},
+        }
+
+    def source_test(name, table, column, depends_on=None, **kwargs):
+        test = generic_test(
+            name,
+            f"source.proj.crm.{table}",
+            column,
+            depends_on=depends_on,
+            model=f"{{{{ get_where_subquery(source('crm', '{table}')) }}}}",
+            **kwargs,
+        )
+        test["attached_node"] = None
+        return test
+
+    accounts, contacts = source("accounts", ["id", "tier"]), source("contacts", ["id", "account_id"])
+    tests = [
+        source_test("accepted_values", "accounts", "tier", values=["free", "paid"]),
+        source_test("not_null", "accounts", "id"),
+        source_test(
+            "relationships",
+            "contacts",
+            "account_id",
+            to="source('crm', 'accounts')",
+            field="id",
+            depends_on=[accounts["unique_id"], contacts["unique_id"]],
+        ),
+    ]
+    project = read_dbt_project(manifest(nodes=tests, sources=[accounts, contacts]))
+    assert project.get_relation(accounts["unique_id"]).get_column("tier").accepted_values == ["free", "paid"]
+    assert project.get_relation(accounts["unique_id"]).get_column("id").notes == ["Never null."]
+    foreign_keys = project.get_relation(contacts["unique_id"]).foreign_keys
+    assert [(fk.column, fk.to_unique_id, fk.to_column) for fk in foreign_keys] == [
+        ("account_id", accounts["unique_id"], "id")
+    ]
+    assert "skipped_tests_without_a_table" not in project.stats
+
+
 def test_contract_constraints_give_primary_and_foreign_keys(shop):
     orders = shop.get_relation("model.shop.orders")
     assert [(fk.column, fk.to_unique_id, fk.to_column, fk.origin) for fk in orders.foreign_keys] == [
@@ -520,12 +571,40 @@ def test_inspector_overlays_comments_columns_and_types(tuva):
     assert columns["person_id"]["type"] == "VARCHAR(16777216)"
 
 
-def test_inspector_column_type_prefers_dbt(shop):
+def test_inspector_keeps_the_warehouse_column_type(shop):
+    """The WHERE clause check tells text columns by the warehouse's type, so dbt's type must not replace it."""
     warehouse = FakeWarehouseInspector(
-        tables={("main", "customers"): [("customer_id", "BIGINT"), ("first_name", "TEXT")]}
+        tables={("main", "customers"): [("customer_id", "BIGINT"), ("first_name", "VARCHAR(16777216)")]}
+    )
+    customers = shop.get_relation("model.shop.customers")
+    assert [customers.get_column(name).data_type for name in ("customer_id", "first_name")] == ["integer", "varchar"]
+    columns = DbtInspector(warehouse_inspector=warehouse, project=shop).get_columns("customers", "main")
+    assert [column["type"] for column in columns] == ["BIGINT", "VARCHAR(16777216)"]
+
+
+def test_inspector_uses_the_dbt_column_type_when_the_warehouse_reports_none(shop):
+    warehouse = FakeWarehouseInspector(
+        tables={("main", "customers"): [("customer_id", sa.types.NullType()), ("first_name", None)]}
     )
     columns = DbtInspector(warehouse_inspector=warehouse, project=shop).get_columns("customers", "main")
     assert [column["type"] for column in columns] == ["integer", "varchar"]
+
+
+def test_inspectors_sharing_a_cache_list_each_schema_once(tuva):
+    warehouse = tuva_warehouse()
+    listed = []
+    get_table_names = warehouse.get_table_names
+
+    def counting_get_table_names(schema=None, **kwargs):
+        listed.append(schema)
+        return get_table_names(schema=schema, **kwargs)
+
+    warehouse.get_table_names = counting_get_table_names
+    cache: dict = {}
+    for _ in range(2):
+        inspector = DbtInspector(warehouse_inspector=warehouse, project=tuva, table_names_cache=cache)
+        assert inspector.get_foreign_keys("input_layer__eligibility", "input_layer")
+    assert listed and len(listed) == len(set(listed))
 
 
 def test_inspector_falls_back_to_the_warehouse_for_tables_dbt_does_not_describe(tuva):
@@ -590,6 +669,7 @@ def make_table_manager(project: Optional[DbtProject], warehouse, schemas: list[s
     manager.schemas = schemas
     manager.verbose = False
     manager.dbt_project = project
+    manager._dbt_table_names = {}
     manager.client_db = SimpleNamespace(get_inspector=lambda conn: warehouse)
     return manager
 
@@ -667,6 +747,9 @@ async def sqlite_session():
     async with engine.begin() as conn:
         await conn.run_sync(lambda sync_conn: models.DbtProjectInfo.__table__.create(sync_conn))
         await conn.run_sync(lambda sync_conn: models.DbtRelationInfo.__table__.create(sync_conn))
+        # A stand-in for connect.database, which saving a dbt project checks the database's owner against
+        await conn.execute(sa.text('CREATE TABLE "database" (client_id INTEGER NOT NULL, db_id INTEGER PRIMARY KEY)'))
+        await conn.execute(sa.text('INSERT INTO "database" (client_id, db_id) VALUES (1, 7), (1, 8)'))
     return engine, async_sessionmaker(engine, expire_on_commit=False)
 
 
@@ -823,14 +906,14 @@ def test_migration_only_adds_new_tables_and_client_views():
     module = load_migration()
     assert module.down_revision == "51db0d589e76"
     sql = migration_sql("upgrade")
-    assert "CREATE TABLE connect.dbt_project" in sql
-    assert "CREATE TABLE connect.dbt_relation" in sql
+    assert "CREATE TABLE IF NOT EXISTS connect.dbt_project" in sql
+    assert "CREATE TABLE IF NOT EXISTS connect.dbt_relation" in sql
     assert "ALTER TABLE" not in sql and "DROP" not in sql
     # Views for the clients that exist, found when the migration runs
     assert "schema_name ~ '^connect[0-9]+$'" in sql
     for table in ("dbt_project", "dbt_relation"):
         assert (
-            f"'CREATE VIEW ' || quote_ident(client_schema) || '.{table} WITH (security_invoker=TRUE) AS "
+            f"'CREATE OR REPLACE VIEW ' || quote_ident(client_schema) || '.{table} WITH (security_invoker=TRUE) AS "
             f"SELECT * FROM connect.{table} WHERE client_id = ' || substring(client_schema from 8)::int;"
         ) in sql
     assert "%" not in sql
@@ -848,7 +931,9 @@ def test_migration_downgrade_drops_views_before_tables():
 def test_migration_matches_the_models(model_class):
     sql = migration_sql("upgrade")
     table = model_class.__table__
-    create = re.search(rf"CREATE TABLE {table.schema}\.{table.name} \((.*?)\n\);", sql, flags=re.DOTALL).group(1)
+    create = re.search(
+        rf"CREATE TABLE IF NOT EXISTS {table.schema}\.{table.name} \((.*?)\n\);", sql, flags=re.DOTALL
+    ).group(1)
     migrated = {
         match.group(1): "NOT NULL" in match.group(0)
         for match in re.finditer(r"^\s+(\w+) [A-Z]\w*(?:\([^)]*\))?[^,\n]*", create, flags=re.MULTILINE)
@@ -955,12 +1040,25 @@ def test_tool_returns_the_code_file_materialization_and_upstreams(tuva):
     assert FakeHandler.thoughts == ["Reading the dbt code for INPUT_LAYER.INPUT_LAYER__ELIGIBILITY..."]
 
 
-def test_tool_hides_upstreams_the_user_cannot_query(tuva):
+def test_tool_only_offers_to_step_into_upstreams_the_user_can_query(tuva):
     output, _ = run_tool(
         tuva, permitted=["input_layer.input_layer__eligibility"], table_name="input_layer__eligibility"
     )
-    assert "input_layer.eligibility" not in output.split("Compiled SQL")[0]
-    assert "1 upstream relation(s) are not tables you can query" in output
+    before_code, code = output.split("Compiled SQL")
+    assert "input_layer.eligibility" not in before_code
+    assert "call get_dbt_code_3 with one of these" not in before_code
+    assert (
+        "1 other upstream relation(s) are not tables you can query, so get_dbt_code_3 can't step into them" in output
+    )
+    # The code is shown as dbt has it, so it still names the upstream table, and the tool says so
+    assert '"input_layer"."eligibility"' in code
+    assert "Their names may appear in the code below." in before_code
+    # The upstream table itself is refused like a table that doesn't exist
+    refused, _ = run_tool(
+        tuva, permitted=["input_layer.input_layer__eligibility"], table_name="input_layer.eligibility"
+    )
+    missing, _ = run_tool(tuva, permitted=["input_layer.input_layer__eligibility"], table_name="input_layer.nope")
+    assert refused.replace("input_layer.eligibility", "X") == missing.replace("input_layer.nope", "X")
 
 
 def test_tool_refuses_tables_the_connection_cannot_query(tuva):

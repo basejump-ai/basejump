@@ -28,7 +28,8 @@ MAX_UPSTREAM_LISTED = 25
 TOOL_DESCRIPTION = """\
 Returns the dbt code that builds a table of this database: the compiled SQL that runs in the warehouse (when \
 available) and the dbt SQL as written with its Jinja, the file path, the materialization and the upstream tables it \
-selects from. Call it again with an upstream table name to step upstream. \
+selects from. Call it again with an upstream table name to step upstream. The code can name tables that you can't \
+query: only query the tables in the table information. \
 Use it when the table and column descriptions don't answer how the data was produced, for example: how a column is \
 derived or calculated, which filters, joins or deduplication the model applies (and so which rows are in the \
 table), what a coded value or flag means, or which of two similar tables to use. \
@@ -121,6 +122,10 @@ class DbtCodeTool(BaseTool):
         return name
 
     async def format_upstream(self, relation: DbtRelation, permitted: dict[str, str]) -> list[str]:
+        """List the upstream tables the tool can be called with, which are the ones the connection may query.
+
+        This is not a way to hide the others: a model's code names every table it selects from.
+        """
         upstream = await crud_dbt.get_dbt_relations(db=self.db, db_id=self.db_id, unique_ids=relation.depends_on)
         listed = []
         hidden = 0
@@ -145,7 +150,11 @@ class DbtCodeTool(BaseTool):
         elif not hidden:
             lines.append("It selects from no other dbt models, seeds, snapshots or sources.")
         if hidden:
-            lines.append(f"{hidden} upstream relation(s) are not tables you can query, so they are not shown.")
+            # Only the list leaves them out: the code below can still name them
+            lines.append(
+                f"{hidden} other upstream relation(s) are not tables you can query, so {self.tool_name} can't step "
+                "into them. Their names may appear in the code below."
+            )
         return lines
 
     async def format_relation(self, relation: DbtRelation, table_name: str, permitted: dict[str, str]) -> str:
@@ -204,7 +213,8 @@ class DbtCodeTool(BaseTool):
                         f"More than one table is named {table_name}. Call {self.tool_name} again with one of: "
                         + ", ".join(candidates)
                     )
-                # The same answer whether the table doesn't exist or isn't permitted, so nothing is revealed
+                # The same answer whether the table doesn't exist or isn't permitted. The code of a permitted
+                # table can still name a table that isn't, since it is shown as dbt has it
                 return (
                     f"There is no table named {table_name} that you can query. Use the table name exactly as the "
                     "table information shows it, as schema.table."
