@@ -3,6 +3,7 @@
 from typing import Optional
 
 import sqlalchemy as sa
+
 from basejump.core.database.inspector.base import StandardInspector
 
 

@@ -1,0 +1,78 @@
+# Runs the test suite in a container next to its own Postgres and Redis:
+#
+#   docker compose -f docker-compose.test.yaml run --rm tests
+#   docker compose -f docker-compose.test.yaml down -v
+#
+# The network is internal, so the containers reach each other and nothing else. The AI models are replaced by
+# offline fakes (test_support/fake_ai.py), and a test that tried to call a real service would fail to connect.
+# No ports are published, so this runs alongside the demo's containers in basejump-demo/docker-compose.yaml.
+name: basejump-test
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: basejump
+      POSTGRES_PASSWORD: basejump
+      POSTGRES_DB: basejump
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U basejump"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    networks:
+      - offline
+
+  cache:
+    image: redis/redis-stack-server:7.4.0-v1
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    networks:
+      - offline
+
+  tests:
+    image: basejump-test
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.test
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+    environment:
+      BASEJUMP_DB_HOST: db
+      BASEJUMP_DB_PORT: "5432"
+      BASEJUMP_DB_USER: basejump
+      BASEJUMP_DB_PASSWORD: basejump
+      BASEJUMP_DB_NAME: basejump
+      # The same database again, under the names the query timeout tests read. Without them those tests are skipped.
+      BASEJUMP_LOCAL_DB_HOST: db
+      BASEJUMP_LOCAL_DB_PORT: "5432"
+      BASEJUMP_LOCAL_DB_USER: basejump
+      BASEJUMP_LOCAL_DB_PASSWORD: basejump
+      BASEJUMP_LOCAL_DB_NAME: basejump
+      BASEJUMP_REDIS_HOST: cache
+      BASEJUMP_REDIS_PORT: "6379"
+      # A Fernet key used only by tests, for encrypting connection credentials in the test database
+      BASEJUMP_ENCRYPTION_KEY: YmFzZWp1bXAtdGVzdC1vbmx5LWVuY3J5cHRpb24ta3k=
+      # Hugging Face libraries would otherwise try to download models
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+    volumes:
+      - .:/work
+    working_dir: /work
+    # The coverage report is printed, and written to coverage.xml and htmlcov/ in the checkout
+    command: >
+      python -m pytest tests
+      --cov --cov-config=.coveragerc --cov-report=term --cov-report=xml --cov-report=html
+      --timeout=300 -o log_cli=false -p no:cacheprovider -q
+    networks:
+      - offline
+
+networks:
+  offline:
+    internal: true

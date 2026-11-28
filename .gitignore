@@ -39,3 +39,7 @@ coverage.sh
 
 # Packaging
 dist/
+
+# Coverage reports
+coverage.xml
+htmlcov/
