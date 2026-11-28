@@ -10,7 +10,7 @@ from sqlalchemy.orm import load_only, selectinload
 from basejump.core.common.config.logconfig import set_logging
 from basejump.core.database.crud import utils as crud_utils
 from basejump.core.database.manager import TableManager
-from basejump.core.models import constants
+from basejump.core.models import constants, errors
 from basejump.core.models import schemas as sch
 from basejump.core.models.models import (
     ConnTableAssociation,
@@ -131,11 +131,9 @@ async def upload_table_names(
     # TODO: Raise this error into an HTTP Exception
     # logger.debug("Uploading tables: %s", tables)
     permitted_tables_dict = {table.full_table_name.lower(): table for table in permitted_tables}
-    try:
-        assert tables
-    except AssertionError:
+    if not tables:
         logger.error(constants.NO_TABLES)
-        raise AssertionError(constants.NO_TABLES)
+        raise errors.NoTablesFound(constants.NO_TABLES)
 
     found_permitted_table = False
     new_table = False
@@ -182,9 +180,7 @@ async def upload_table_names(
             )
             db.add(table_cols)
     await db.commit()
-    try:
-        assert found_permitted_table
-    except AssertionError:
+    if not found_permitted_table:
         logger.warning(constants.NO_PERMITTED_TABLES)
     return tables
 

@@ -10,9 +10,7 @@ def check_user_permissions(required_role: enums.UserRoles, user_role: enums.User
     """Verify the user has sufficient permissions"""
     required_permission_lvl = enums.USER_ROLES_LVL_LKUP[required_role.value]
     user_permission_lvl = enums.USER_ROLES_LVL_LKUP[user_role.value]
-    try:
-        assert user_permission_lvl >= required_permission_lvl
-    except AssertionError:
+    if user_permission_lvl < required_permission_lvl:
         logger.error("Reqd permission lvl %s", required_permission_lvl)
         logger.error("User permission lvl %s", user_permission_lvl)
         raise errors.UnauthorizedUserRole

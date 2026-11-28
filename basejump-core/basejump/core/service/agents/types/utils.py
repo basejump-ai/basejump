@@ -13,7 +13,7 @@ from basejump.core.database.connector import Connector
 from basejump.core.database.crud import crud_chat, crud_connection, crud_result
 from basejump.core.database.result import store
 from basejump.core.database.utils import extract_visual_info
-from basejump.core.models import constants, models
+from basejump.core.models import constants, errors, models
 from basejump.core.models import schemas as sch
 from basejump.core.service.agents.tools.visualize import VisTool
 
@@ -38,7 +38,8 @@ async def refresh_result(
     conn_db = await Connector.get_db_conn(db_conn=db_conn, db_params=db_params)
     # Get the initial prompt
     initial_prompt = await crud_chat.get_initial_prompt_for_result(db=db, result_uuid=result.result_uuid)
-    assert initial_prompt, "Missing chat history"
+    if not initial_prompt:
+        raise errors.NotFoundError(f"Missing chat history: no initial prompt found for result {result.result_uuid}")
     async with query.ClientQueryRecorder(
         client_conn_params=conn_db.conn_params,
         sql_query=result.sql_query,
@@ -92,7 +93,8 @@ well as the same/similar axis ranges and/or format. Here is the visual informati
 """
     logger.debug("Refresh visual result prompt: %s", visual_info)
     # Query the VisTool
-    assert visual_result.parent_msg_uuid, "Missing parent msg UUID"
+    if not visual_result.parent_msg_uuid:
+        raise errors.InvariantViolation(f"Missing parent msg UUID for visual result {visual_result.visual_result_id}")
     result_uuid = visual_result.result_uuid
     vis_tool = VisTool(
         llm=llm,
@@ -106,8 +108,10 @@ well as the same/similar axis ranges and/or format. Here is the visual informati
 
     await vis_tool.get_plot(result_uuid=result_uuid, prompt=prompt)
     # Return the new visual result
-    assert query_result, "There should be a query result - check your code"
-    assert query_result.visual_result_uuid
+    if not query_result:
+        raise errors.InvariantViolation("There should be a query result - check your code")
+    if not query_result.visual_result_uuid:
+        raise errors.VisualRefreshError(f"The visualization could not be recreated for result {result_uuid}")
     return await crud_result.get_visual_result(db=db, visual_result_uuid=query_result.visual_result_uuid)
 
 
@@ -134,7 +138,12 @@ async def refresh_results(
     result_manager = result_store.get_result_manager(result.result_file_path)
     file_gen_func = result_manager.get_stream_result_generator()
     stream_gen = file_gen_func()
-    rows_base = next(stream_gen)
+    # The result file was just written by refresh_result, so ResultNotFoundError and ResultStreamError are real
+    # failures and are left to propagate. An empty file gives no rows.
+    try:
+        rows_base = next(stream_gen, b"")
+    finally:
+        stream_gen.close()
     rows = [tuple(row.split(",")) for row in rows_base.decode("utf-8").splitlines()]
     message_query_result = sch.MessageQueryResult.from_orm(result)
     query_res = sch.QueryResult(

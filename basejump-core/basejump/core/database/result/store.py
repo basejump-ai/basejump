@@ -448,50 +448,54 @@ class S3ResultStore(ResultStore):
         columns = result.keys()
         csv_writer.writerow(columns)  # Write column names as header
 
-        # Process rows one by one and upload in chunks
-        # HACK: Use pagination since server-side cursors aren't available for redshift
-        for row in result:
-            if self.counter <= constants.AI_RESULT_PREVIEW_CT:
-                self.ai_query_result_view.append(row)
-            self.counter += 1
-            self.total_row_counter += 1
-            cleaned_row = self.clean_row(row)  # Clean the row to handle newlines
-            csv_writer.writerow(cleaned_row)
+        # An error part way, such as the query being cancelled, deletes the parts uploaded so far
+        with self._cancel_upload_on_error(s3_file_key=file_info.file_name):
+            # Process rows one by one and upload in chunks
+            # HACK: Use pagination since server-side cursors aren't available for redshift
+            for row in result:
+                if self.counter <= constants.AI_RESULT_PREVIEW_CT:
+                    self.ai_query_result_view.append(row)
+                self.counter += 1
+                self.total_row_counter += 1
+                cleaned_row = self.clean_row(row)  # Clean the row to handle newlines
+                csv_writer.writerow(cleaned_row)
 
-            # Save the preview if it hasn't been saved
-            if self.counter == 100 and not self.saved_preview:
-                self.save_preview(
-                    preview_file_name=file_info.preview_file_name,
-                    preview_file_path=file_info.preview_file_path,
+                # Save the preview if it hasn't been saved
+                if self.counter == 100 and not self.saved_preview:
+                    self.save_preview(
+                        preview_file_name=file_info.preview_file_name,
+                        preview_file_path=file_info.preview_file_path,
+                        buffer=buffer,
+                        text_wrapper=text_wrapper,
+                    )
+
+                # buffer.tell() trails the text wrapper by at most its small internal buffer, so this check is cheap
+                if self.uploaded_bytes + buffer.tell() > self.upload_limit_bytes:
+                    self.abort_upload(s3_file_key=file_info.file_name)
+                # Parts wait for the preview, which is cut from the buffer at row 100 and needs the header and every
+                # row so far. A result that ends before then goes up as a single upload, which saves the preview.
+                if self.saved_preview and buffer.tell() >= self.next_part_size:
+                    self.upload_chunk(s3_file_key=file_info.file_name, buffer=buffer, text_wrapper=text_wrapper)
+
+            text_wrapper.flush()
+            # Measured before the final upload, which rewinds the buffer
+            file_size_bytes = self.uploaded_bytes + buffer.tell()
+            if file_size_bytes > self.upload_limit_bytes:
+                self.abort_upload(s3_file_key=file_info.file_name)
+
+            # Complete the multipart upload
+            if self.multipart_upload:
+                self.complete_multipart_upload(
+                    s3_file_key=file_info.file_name, buffer=buffer, text_wrapper=text_wrapper
+                )
+            else:
+                # Otherwise use a single upload
+                self.single_upload(
+                    s3_file_key=file_info.file_name,
                     buffer=buffer,
                     text_wrapper=text_wrapper,
+                    preview_file_name=file_info.preview_file_name,
                 )
-
-            # buffer.tell() trails the text wrapper by at most its small internal buffer, so this check is cheap
-            if self.uploaded_bytes + buffer.tell() > self.upload_limit_bytes:
-                self.abort_upload(s3_file_key=file_info.file_name)
-            # Parts wait for the preview, which is cut from the buffer at row 100 and needs the header and every
-            # row so far. A result that ends before then goes up as a single upload, which saves the preview.
-            if self.saved_preview and buffer.tell() >= self.next_part_size:
-                self.upload_chunk(s3_file_key=file_info.file_name, buffer=buffer, text_wrapper=text_wrapper)
-
-        text_wrapper.flush()
-        # Measured before the final upload, which rewinds the buffer
-        file_size_bytes = self.uploaded_bytes + buffer.tell()
-        if file_size_bytes > self.upload_limit_bytes:
-            self.abort_upload(s3_file_key=file_info.file_name)
-
-        # Complete the multipart upload
-        if self.multipart_upload:
-            self.complete_multipart_upload(s3_file_key=file_info.file_name, buffer=buffer, text_wrapper=text_wrapper)
-        else:
-            # Otherwise use a single upload
-            self.single_upload(
-                s3_file_key=file_info.file_name,
-                buffer=buffer,
-                text_wrapper=text_wrapper,
-                preview_file_name=file_info.preview_file_name,
-            )
         if self.counter == 1:
             metric_start = time.perf_counter()
             self.get_metric_value(
@@ -514,6 +518,20 @@ class S3ResultStore(ResultStore):
             file_info=file_info,
             columns=columns,
         )
+
+    @contextmanager
+    def _cancel_upload_on_error(self, s3_file_key: str) -> Iterator[None]:
+        """Delete the parts of an unfinished multipart upload when storing stops with an error, so no incomplete
+        upload is left open in S3. AbortMultipartUpload has already deleted them."""
+        try:
+            yield
+        except errors.AbortMultipartUpload:
+            raise
+        except BaseException:
+            if self.multipart_upload:
+                logger.warning("Storing the result stopped with an error, aborting the multipart upload")
+                self.cancel_multipart_upload(s3_file_key=s3_file_key)
+            raise
 
     def get_result_manager(self, result_file_path: str):
         return manager.S3ResultManager(result_file_path=result_file_path, aws_s3_config=self.aws_s3_config)
@@ -565,7 +583,7 @@ class S3ResultStore(ResultStore):
                 )
         except Exception as e:
             logger.error("Error in stream query results %s", str(e))
-            raise e
+            raise
         self.upload_id = multipart_upload["UploadId"]
         self.multipart_upload = True
 
@@ -621,7 +639,7 @@ class S3ResultStore(ResultStore):
                     )
                 except Exception as e:
                     logger.warning("Error when in multipart upload %s", str(e))
-                    raise e
+                    raise
         except Exception as e:
             logger.warning(f"Error when aborting multipart upload: {str(e)}")
 
@@ -656,7 +674,8 @@ class S3ResultStore(ResultStore):
         except ClientError as e:
             logger.error("Invalid client creds: %s", str(e))
             raise errors.InvalidClientCredentials
-        assert self.saved_preview
+        if not self.saved_preview:
+            raise errors.InvariantViolation("The result preview should have been saved before the final upload")
 
     def save_preview(
         self,

@@ -108,7 +108,8 @@ will be ignored; using memory's chat history instead."""
             raise errors.NotFoundError("No connections found")
         self.sql_tool_contexts = []
         for conn in connections:
-            assert isinstance(conn, models.DBConn)
+            if not isinstance(conn, models.DBConn):
+                raise errors.InvariantViolation(f"Expected a DBConn, got {type(conn).__name__}")
             sql_tool_context = await tool_utils.get_sql_tool_context(service_context=self.service_context, conn=conn)
             self.sql_tool_contexts.append(sql_tool_context)
         await self.db.commit()  # NOTE: Closing transaction to avoid idle in transaction
@@ -210,11 +211,15 @@ will be ignored; using memory's chat history instead."""
         ):
             if message_pair.response:
                 # Update the prompt ID for token cost calcs to just use previous cost
-                assert message_pair.response.metadata, "Missing ChatResponse metadata"
+                if not message_pair.response.metadata:
+                    raise errors.InvariantViolation("Missing ChatResponse metadata")
                 prompt_hist = await crud_chat.get_prompt_history(
                     db=self.db, prompt_uuid=uuid.UUID(message_pair.response.metadata.prompt_uuid)
                 )
-                assert prompt_hist
+                if not prompt_hist:
+                    raise errors.NotFoundError(
+                        f"Prompt history not found for prompt_uuid {message_pair.response.metadata.prompt_uuid}"
+                    )
                 self.prompt_metadata.prompt_id = prompt_hist.prompt_id
         return message_pair
 
@@ -257,7 +262,8 @@ will be ignored; using memory's chat history instead."""
                 visual_result=visual_result,
                 callback_manager=self.prompt_metadata.callback_manager,
             )
-            assert query_result.message_query_result, "Need query result"
+            if not query_result.message_query_result:
+                raise errors.InvariantViolation("Need query result")
             self.memory.query_result = query_result.message_query_result
             # Get the response using SQL query results
             new_prompt_base = prompts.sql_result_prompt_basic(query_result=query_result)

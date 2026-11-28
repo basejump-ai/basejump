@@ -20,6 +20,10 @@ from basejump.core.service.agents.tools.sql.parser import SQLParser
 logger = set_logging(handler_option="stream", name=__name__)
 
 
+class _FilterMismatch(Exception):
+    """Raised inside SQLValidator when a WHERE clause filter value does not match the database values."""
+
+
 class SQLValidator:
     def __init__(
         self,
@@ -169,7 +173,8 @@ table, but you miscapitalized it/them: {", ".join(miscapitalized_columns)}'
             logger.info("Found verified similar SQL Query from semantic cache")
         else:
             # If it's not identical after checking the WHERE clause, then it is not verified
-            assert self.chat_metadata.semcache_response
+            if not self.chat_metadata.semcache_response:
+                raise errors.InvariantViolation("check_query_where_clause needs a semantic cache response")
             self.chat_metadata.semcache_response.verified = False
 
     async def _extend_db_columns(self, columns: list[sch.DBColumn]) -> None:
@@ -196,7 +201,8 @@ table, but you miscapitalized it/them: {", ".join(miscapitalized_columns)}'
     async def _get_db_column_filters(self, column: sch.DBColumn, db_column: sch.DBColumn):
         # Do a fuzzy match to find similar values
         tbl_name = db_utils.get_table_name_from_column(column=column)
-        assert column.column_w_func, "This should be populated. Check your code and fix."
+        if not column.column_w_func:
+            raise errors.InvariantViolation("column_w_func needs to be populated before getting column filters")
         # Get distinct values
         ast = exp.select(column.column_w_func).from_(tbl_name)
         # Loop through filters and create a like
@@ -265,8 +271,9 @@ table, but you miscapitalized it/them: {", ".join(miscapitalized_columns)}'
                         regexed_filter = filter_.replace("%", ".*")
                         if re.fullmatch(regexed_filter, db_filter):
                             match = True
-                    assert match
-            except AssertionError:
+                    if not match:
+                        raise _FilterMismatch
+            except _FilterMismatch:
                 column_str = db_utils.get_column_str(column=column)
                 # TODO: Clean up, not very DRY
                 if attempted_fuzzy_match:
@@ -300,8 +307,9 @@ format: {db_col_filters}\n"""
             # Values must match exactly
             try:
                 for filter_ in column.filters:
-                    assert filter_ in db_column.filters
-            except AssertionError:
+                    if filter_ not in db_column.filters:
+                        raise _FilterMismatch
+            except _FilterMismatch:
                 logger.error("The column that failed was %s", filter_)
                 logger.error("Here are the column filters %s", column.filters)
                 logger.error("Here are the DB column filters %s", db_column.filters)

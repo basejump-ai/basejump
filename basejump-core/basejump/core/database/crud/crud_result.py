@@ -4,12 +4,13 @@ import uuid
 from abc import ABC, abstractmethod
 from typing import Optional
 
-from basejump.core.common.config.logconfig import set_logging
-from basejump.core.database.crud import crud_connection, crud_main
-from basejump.core.models import models
-from basejump.core.models import schemas as sch
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from basejump.core.common.config.logconfig import set_logging
+from basejump.core.database.crud import crud_connection, crud_main
+from basejump.core.models import errors, models
+from basejump.core.models import schemas as sch
 
 logger = set_logging(handler_option="stream", name=__name__)
 
@@ -96,7 +97,8 @@ async def get_result_filtered(
     result_id: Optional[int] = None,
 ) -> Optional[models.ResultHistory]:
     """This function applies a check to see if the user should have access to the data for a single result"""
-    assert result_uuid or result_id, "Need either a result id or a result uuid"
+    if not (result_uuid or result_id):
+        raise errors.InvariantViolation("Need either a result id or a result uuid")
     stmt = select(models.ResultHistory).distinct()
     if result_uuid:
         stmt = stmt.filter_by(result_uuid=result_uuid)

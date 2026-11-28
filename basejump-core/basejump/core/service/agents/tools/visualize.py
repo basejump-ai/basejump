@@ -119,7 +119,8 @@ before attempting to visualize."""
             c2p = cp(df, chat=self.llm)
             visual = c2p(prompt + " Do not use the pandas library in your filters. It is not available for use.")
             visual_json = visual.figure.to_json()
-        except Exception:
+        except Exception as e:
+            logger.warning(f"Chart creation failed for result {result_uuid}: {str(e)}")
             return "Chart creation was unsuccessful for your prompt and result UUID"
         visual_result_uuid = uuid.uuid4()
         self.query_result.visual_result_uuid = visual_result_uuid

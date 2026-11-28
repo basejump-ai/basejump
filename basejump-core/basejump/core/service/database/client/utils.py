@@ -13,6 +13,7 @@ from basejump.core.database.connector import Connector
 from basejump.core.database.crud import crud_connection
 from basejump.core.database.manager import TableManager
 from basejump.core.database.vector.utils import get_index_name
+from basejump.core.models import errors
 from basejump.core.models import schemas as sch
 
 logger = set_logging(handler_option="stream", name=__name__)
@@ -80,7 +81,8 @@ async def setup_connection(
     background_tasks.add(task)
     task.add_done_callback(background_tasks.discard)
     db_params = await crud_connection.get_database_params_from_id(db=db, db_id=db_login.db_id)
-    assert db_params
+    if not db_params:
+        raise errors.NotFoundError(f"Database params not found for db_id {db_login.db_id}")
     return sch.GetSQLConn(
         conn_uuid=db_login.conn_uuid,
         db_uuid=copy.copy(db_params.db_uuid),
@@ -105,7 +107,8 @@ async def setup_db(
             conn_params.schemas = await tbl_manager.validate_schemas()
     # Create the alias name if it doesn't exist
     await create_alias_name(db=db, conn_params=conn_params)
-    assert conn_params.database_name_alias
+    if not conn_params.database_name_alias:
+        raise errors.InvariantViolation("A database name or database name alias is required")
     # Save the vector db connection
     if not db_uuid:
         db_uuid = uuid.uuid4()

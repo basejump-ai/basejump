@@ -100,7 +100,8 @@ vector_db_uuid: {str(vector_db_uuid)}
         # TODO: See if I need varying names for different databases
         func = self.get_sql_tables
         name = constants.get_sql_tables_tool_nm(conn_id=self.conn_id)
-        assert func.__name__ in name
+        if func.__name__ not in name:
+            raise errors.InvariantViolation(f"Tool name {name} should contain the function name {func.__name__}")
         tool_metadata = create_tool_metadata(
             fn=func,
             name=name,
@@ -317,7 +318,7 @@ Here is the prompt that needs to be broken out: \n\n\
                     logger.warning("Error found when updating DB index: %s", str(e))
                 raise errors.SQLIndexError(constants.REINDEXING_DB_ERROR_MSG)
             else:
-                raise e
+                raise
         if not tables:
             raise errors.NoRelevantTables(
                 """No relevant tables found for this question. Please rephrase your question and try again \

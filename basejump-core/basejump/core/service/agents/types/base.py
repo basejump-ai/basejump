@@ -133,7 +133,7 @@ instructions for the expected output format: \n{EXPECTED_OUTPUT_INSTRUCTIONS}\
             except Exception as e:
                 error_text = str(e)
                 logger.error(error_text)
-                raise e
+                raise
         return message
 
     async def prompt_agent(self) -> sch.Message:

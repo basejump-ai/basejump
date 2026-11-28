@@ -90,6 +90,18 @@ class SQLRunError(Exception):
     pass
 
 
+READ_ONLY_SQL_ERROR = """Only a single read-only query can be run: one SELECT statement, optionally with CTEs or \
+UNION/INTERSECT/EXCEPT. {reason} Rewrite it as one SELECT statement that only reads data."""
+
+
+class ReadOnlySQLError(Exception):
+    """Raised when SQL is not a single read-only query and must not be run against a client database."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(READ_ONLY_SQL_ERROR.format(reason=reason))
+
+
 class NoRelevantTables(Exception):
     pass
 
@@ -228,3 +240,32 @@ The results are too large and the query needs to be filtered."
 class UploadFileTooLarge(Exception):
     def __init__(self, max_file_size: str):
         super().__init__(f"The uploaded file is larger than the max file size of {max_file_size}.")
+
+
+class InvariantViolation(AssertionError):
+    """Raised when code is called in a way, or reaches a state, that its callers should have ruled out,
+    such as a value that is always set by construction being None.
+
+    Subclasses AssertionError so callers that already handle AssertionError keep working."""
+
+
+class NoTablesFound(AssertionError):
+    """Raised when a database has no tables to index.
+
+    Subclasses AssertionError so callers that already handle AssertionError keep working."""
+
+
+class VisualRefreshError(Exception):
+    """Raised when a visualization could not be recreated while refreshing a result."""
+
+
+class ResultNotFoundError(Exception):
+    """Raised when a stored result file does not exist."""
+
+
+class ResultStreamError(Exception):
+    """Raised when a stored result file could not be read for a reason other than it not existing."""
+
+
+class ResultDeleteError(Exception):
+    """Raised when a stored result file could not be deleted for a reason other than it not existing."""

@@ -88,9 +88,7 @@ class ChatAgentSetup(AgentSetup):
         chat = await crud_chat.get_chat(
             db=self.db, chat_uuid=self.chat_metadata.chat_uuid, user_id=self.prompt_metadata.user_id
         )
-        try:
-            assert chat
-        except AssertionError:
+        if not chat:
             raise errors.ChatUUIDNotFound
         if not chat.chat_name:
             chat.chat_name = self.prompt_metadata.initial_prompt

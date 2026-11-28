@@ -3,6 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from basejump.core.common.config.logconfig import set_logging
 from basejump.core.database.utils import get_table_names, get_table_schemas
+from basejump.core.models import errors
 from basejump.core.models.models import Base
 
 logger = set_logging(handler_option="stream", name=__name__)
@@ -113,7 +114,8 @@ class LocalSession:
         return self.session
 
     async def close(self):
-        assert self.session
+        if self.session is None:
+            raise errors.InvariantViolation("LocalSession.close() was called before open()")
         await self.session.close()
 
     async def delete_schemas(self, delete_shared=False):

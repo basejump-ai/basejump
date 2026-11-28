@@ -9,7 +9,7 @@ from llama_index.core.callbacks.token_counting import TokenCountingEvent
 
 from basejump.core.common.config.logconfig import set_logging
 from basejump.core.common.config.settings import settings
-from basejump.core.models import enums
+from basejump.core.models import enums, errors
 from basejump.core.models import schemas as sch
 
 logger = set_logging(handler_option="stream", name=__name__)
@@ -90,7 +90,8 @@ def get_azure_pricing(query: enums.AzurePricingQueries) -> Decimal:
         if len(json_data["Items"]) > 1:
             logger.warning("More than 1 item found for that Azure query. Defaulting to the first item")
         price = json_data["Items"][0]["retailPrice"]
-        assert price
+        if not price:
+            raise errors.NotFoundError(f"Azure retail price is empty for query: {query.value}")
     # If there is an error, then default to the default manually set prices
     except Exception:
         logger.warning("Azure price not found. Defaulting to latest GPT-41 price")

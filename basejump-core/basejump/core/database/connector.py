@@ -7,7 +7,6 @@ from abc import ABC, abstractmethod
 from typing import ClassVar, Optional, Union
 
 import boto3
-import psycopg2
 import sqlalchemy as sa
 from cryptography.fernet import Fernet
 from sqlalchemy import URL, create_engine, text
@@ -54,13 +53,11 @@ class Connector(ABC):
     def __init__(self, conn_params: sch.SQLDBSchema, echo: bool = False):
         self.conn_params = conn_params
         self.echo = echo
-        # TODO: Make this more robust
-        try:
-            assert conn_params.database_type == self.database_type
-        except AssertionError:
-            raise TypeError("Connector class used does not match database type passed in conn_params")
-        except AttributeError:
+        database_type = getattr(type(self), "database_type", None)
+        if database_type is None:
             raise AttributeError("Connector subclasses must have a database_type defined as a class attribute.")
+        if conn_params.database_type != database_type:
+            raise TypeError("Connector class used does not match database type passed in conn_params")
 
     @abstractmethod
     def get_ssl_args(self) -> tuple:
@@ -162,13 +159,15 @@ class Connector(ABC):
             # Convert from bytes to string
             # TODO: Use an StrEnum or something more robust than this
             if key in ["query", "schemas"]:
-                assert bytes_value, "Value needs to not be None"
+                if not bytes_value:
+                    raise errors.InvariantViolation(f"The encrypted connection value '{key}' is missing")
                 json_value = bytes_value.decode("UTF-8")
                 new_value = json.loads(json_value)
             elif key == "port":
                 new_value = int.from_bytes(bytes_value, byteorder="big") if bytes_value else None
             else:
-                assert bytes_value, "Value should not be None"
+                if not bytes_value:
+                    raise errors.InvariantViolation(f"The encrypted connection value '{key}' is missing")
                 new_value = bytes_value.decode("UTF-8")
 
             conn_params[key] = new_value
@@ -245,12 +244,11 @@ class Connector(ABC):
         try:
             conn_params_obj = sch.SQLDBSchema(**conn_params, data_source_desc=db_conn.data_source_desc)
         except Exception as e:
-            logger.error("Here are the params")
-            logger.error("Here is the query: %s", conn_params["query"])
+            # The decrypted params hold the password and may hold credentials in the query, so log only their names
+            logger.error("Error in get_db_conn building connection params with fields: %s", sorted(conn_params))
             logger.error("Here is the schema: %s", conn_params["schemas"])
-            logger.error("Error in get_db_conn %s", str({**conn_params}))
             logger.warning(str(e))
-            raise e
+            raise
         return cls.get_database_to_connect(conn_params=conn_params_obj)
 
     @classmethod
@@ -348,7 +346,7 @@ class Connector(ABC):
             with engine.connect() as connection:
                 connection.execute(text("SELECT 1"))
                 logger.info("Connection successfully verified")
-        except (Exception, sa.exc.OperationalError, psycopg2.OperationalError) as e:
+        except Exception as e:
             logger.error("Error in verify_client_connection %s", str(e))
             raise errors.ConnectorError("Database credentials are incorrect")
         finally:
@@ -363,11 +361,8 @@ class AthenaConnector(Connector):
 
     def get_conn_uri(self, hide_password: bool = False) -> str:
         query = self.conn_params.query or {}
-        try:
-            assert query[constants.ATHENA_STAGING_DIR_NAME]
-        except (KeyError, AssertionError):
-            # TODO: Add a specific error here instead of general exception
-            raise Exception("To connect to Athena, the s3_staging_dir query argument must be provided.")
+        if not query.get(constants.ATHENA_STAGING_DIR_NAME):
+            raise errors.ConnectorError("To connect to Athena, the s3_staging_dir query argument must be provided.")
         try:
             aws_role_arn = query.pop(constants.AWS_ROLE_ARN_NAME)
             session = self.get_aws_session(aws_role_arn)
@@ -375,8 +370,10 @@ class AthenaConnector(Connector):
             if not credentials:
                 raise ValueError("Unable to retrieve credentials")
             creds = credentials.get_frozen_credentials()
-            assert creds.access_key, "Unable to retrieve AWS access key"
-            assert creds.secret_key, "Unable to retrieve AWS secret key"
+            if not creds.access_key:
+                raise errors.ConnectorError("Unable to retrieve AWS access key")
+            if not creds.secret_key:
+                raise errors.ConnectorError("Unable to retrieve AWS secret key")
             self.conn_params.username = creds.access_key
             self.conn_params.password = creds.secret_key
             self.conn_params.query = {**query, "aws_session_token": creds.token}

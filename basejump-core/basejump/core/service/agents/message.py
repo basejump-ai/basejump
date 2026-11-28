@@ -167,24 +167,22 @@ class ChatMessageHandler(MessageHandler):
     async def _send_api_message(self, api_message: str):
         if self.verbose:
             logger.debug("Webhook API message: %s", api_message)
-        try:
-            assert self.chat_metadata.webhook_url
-            webhook_url = self.chat_metadata.webhook_url
-            async with aiohttp.ClientSession() as session:
-                async with session.post(
-                    headers={**self.chat_metadata.webhook_headers, "Content-Type": "application/json"},  # type: ignore
-                    url=webhook_url,
-                    data=api_message,
-                ) as response:
-                    if response.status != 200:
-                        logger.warning("Webhook status response: %s", response.status)
-                        logger.warning("Webhook status text: %s", response.text)
-        except AssertionError:
+        webhook_url = self.chat_metadata.webhook_url
+        if not webhook_url:
             if self.verbose:
                 logger.debug("No webhook URL found")
                 logger.debug("Webhook header values %s", str(self.chat_metadata.webhook_headers))
             # If no webhook URL, then skip sending the API message
-            pass
+            return
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                headers={**self.chat_metadata.webhook_headers, "Content-Type": "application/json"},  # type: ignore
+                url=webhook_url,
+                data=api_message,
+            ) as response:
+                if response.status != 200:
+                    logger.warning("Webhook status response: %s", response.status)
+                    logger.warning("Webhook status text: %s", response.text)
 
     def process_query_result(self, query_result: sch.MessageQueryResult) -> dict:
         if self.prompt_metadata.return_visual_json and query_result:
@@ -248,7 +246,8 @@ class ChatMessageHandler(MessageHandler):
         return api_message
 
     async def save_messages(self, db: AsyncSession):
-        assert isinstance(self.prompt_metadata, sch.PromptMetadata)
+        if not isinstance(self.prompt_metadata, sch.PromptMetadata):
+            raise errors.InvariantViolation("save_messages needs a PromptMetadata, not a PromptMetadataBase")
         # TODO: Performance could possibly be improved to not update the vector DB table every time
         # for the index_created flg
         await crud_chat.index_chat_history(
@@ -288,10 +287,8 @@ class ChatMessageHandler(MessageHandler):
             )
 
     async def _send_solution_message(self, db: AsyncSession):
-        try:
-            assert isinstance(self.prompt_metadata, sch.PromptMetadata)
-        except AssertionError:
-            raise AssertionError(
+        if not isinstance(self.prompt_metadata, sch.PromptMetadata):
+            raise errors.InvariantViolation(
                 "send_solution_message can only be used within the background task after helper_run_chat has been ran"
             )
         await self.save_messages(db=db)
