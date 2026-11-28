@@ -269,3 +269,11 @@ class ResultStreamError(Exception):
 
 class ResultDeleteError(Exception):
     """Raised when a stored result file could not be deleted for a reason other than it not existing."""
+
+
+class DbtArtifactError(ValueError):
+    """Raised when a dbt artifact (manifest.json or catalog.json) can't be read or isn't a dbt artifact."""
+
+
+class UnsupportedDbtArtifact(DbtArtifactError):
+    """Raised when a dbt artifact uses a schema version that isn't supported."""
