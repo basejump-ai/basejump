@@ -571,8 +571,10 @@ class ModelInfo(BaseModelInfo):
 deployment callback."
             )
         if not self.endpoint_info:
-            assert self.deployment_callback_kwargs, "Need deployment callback kwargs if endpoint info is not defined."
-            assert self.deployment_callback, "Need deployment callback if endpoint info is not defined."
+            if not self.deployment_callback_kwargs:
+                raise ValueError("Need deployment callback kwargs if endpoint info is not defined.")
+            if not self.deployment_callback:
+                raise ValueError("Need deployment callback if endpoint info is not defined.")
             self.endpoint_info = self.deployment_callback(**self.deployment_callback_kwargs)
         return self
 

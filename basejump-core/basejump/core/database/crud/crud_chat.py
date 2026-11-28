@@ -19,7 +19,7 @@ from basejump.core.common.config.logconfig import set_logging
 from basejump.core.database.crud import utils as crud_utils
 from basejump.core.database.utils import add_message_context
 from basejump.core.database.vector.utils import delete_nodes
-from basejump.core.models import constants, enums, models
+from basejump.core.models import constants, enums, errors, models
 from basejump.core.models import schemas as sch
 from basejump.core.models.ai.catalog import AICatalog
 from basejump.core.models.ai.token_price import get_token_count_obj
@@ -292,7 +292,8 @@ async def index_chat_history(
     verbose: bool = False,
 ) -> None:
     chat = await get_chat_from_id(db=db, chat_id=chat_id)
-    assert chat
+    if not chat:
+        raise errors.NotFoundError(f"Chat not found for chat_id {chat_id}")
     # Reindex old chats if not in the index
     if not chat.chat_in_index:
         old_chat_hist = []

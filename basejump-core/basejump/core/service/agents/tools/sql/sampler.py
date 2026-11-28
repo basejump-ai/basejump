@@ -1,5 +1,6 @@
 from typing import Optional
 
+import pandas as pd
 from sqlglot import errors as sqlglot_errors
 from sqlglot import exp, parse_one
 
@@ -11,6 +12,13 @@ from basejump.core.models import schemas as sch
 from basejump.core.service.agents.tools.sql.parser import SQLParser
 
 logger = set_logging(handler_option="stream", name=__name__)
+
+
+def format_sample_value(value) -> str:
+    """Show a database value to the LLM, with NULLs written as NULL instead of None or nan."""
+    if pd.api.types.is_scalar(value) and pd.isna(value):
+        return "NULL"
+    return str(value)
 
 
 class SQLSampler:
@@ -42,18 +50,16 @@ class SQLSampler:
         # TODO: This is a temporary placeholder until the sample values can be added as part of the initial indexing
         # Determine if there is a where clause in the SQL query
         # Get all tables for each column in a dictionary and the column names
-        cols_by_table: dict = {}
+        cols_by_table: dict[str, list[sch.DBColumn]] = {}
         for column in columns:
             table_name = db_utils.get_table_name_from_column(column=column)
-            if not cols_by_table.get(table_name):
-                cols_by_table[table_name] = [column.column_name]
-            else:
-                # Assumes fully_qualified_col_names is returning a set of distinct cols
-                cols_by_table[table_name].append(column.column_name)
+            table_cols = cols_by_table.setdefault(table_name, [])
+            if column.column_name not in [table_col.column_name for table_col in table_cols]:
+                table_cols.append(column)
         # Construct and run the queries
         col_examples = {}
-        for table, cols in cols_by_table.items():
-            cols_str = ",".join(cols)
+        for table, table_cols in cols_by_table.items():
+            cols_str = ",".join([table_col.column_name for table_col in table_cols])
             query = f"SELECT {cols_str} FROM {table}"
             logger.info("SQL query for samples: %s", query)
             # Add a LIMIT using SQLglot
@@ -63,11 +69,22 @@ class SQLSampler:
             # Run the SQL query
             async with ClientQueryRunner(client_conn_params=self.conn_params, sql_query=limited_query) as query_runner:
                 query_result = await query_runner.arun_client_query()
-            # Update the examples list
-            for column_name in query_result.output_df.columns:
-                col_values = db_utils.get_query_column_values(query_result=query_result)
-                stringified_values = ", ".join([str(val) for val in col_values])
-                col_examples[f"{table}.{column_name}"] = stringified_values
+            result_col_ct = len(query_result.output_df.columns)
+            if result_col_ct == 0:
+                # The table has no rows, so there is nothing to show
+                continue
+            if result_col_ct != len(table_cols):
+                logger.warning(
+                    "Skipping sample values, the sample query returned the wrong number of columns: %s",
+                    f"{table} returned {result_col_ct} instead of {len(table_cols)}",
+                )
+                continue
+            # The result columns come back in the order they were selected, so they are matched by position.
+            # Matching by name is not reliable: databases change the case of unquoted names.
+            for column_index, table_col in enumerate(table_cols):
+                col_values = db_utils.get_query_column_values(query_result=query_result, column_index=column_index)
+                stringified_values = ", ".join([format_sample_value(value=val) for val in col_values])
+                col_examples[f"{table}.{table_col.column_name}"] = stringified_values
         final_example_str = ""
         for column_str, values in col_examples.items():
             final_example_str += f"""\

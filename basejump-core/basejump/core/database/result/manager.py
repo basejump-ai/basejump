@@ -5,10 +5,12 @@ import io
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
+from typing import Optional, TypedDict
 
 import aioboto3
 import boto3
 import pandas as pd
+from botocore.exceptions import ClientError
 
 from basejump.core.common.config.logconfig import set_logging
 from basejump.core.database.result import utils as result_utils
@@ -16,6 +18,34 @@ from basejump.core.models import constants, errors
 from basejump.core.models import schemas as sch
 
 logger = set_logging(handler_option="stream", name=__name__)
+
+# Error codes S3 returns when the requested object (or, for HEAD requests, its key) does not exist
+S3_MISSING_OBJECT_CODES = {"NoSuchKey", "404", "NotFound"}
+
+# Size in bytes of the chunks a result file is streamed in
+STREAM_CHUNK_SIZE = 1024 * 1024
+
+
+def _is_s3_missing_object(error: ClientError) -> bool:
+    return error.response.get("Error", {}).get("Code") in S3_MISSING_OBJECT_CODES
+
+
+class S3ClientKwargs(TypedDict):
+    region_name: str
+    aws_access_key_id: Optional[str]
+    aws_secret_access_key: Optional[str]
+
+
+def get_s3_client_kwargs(aws_s3_config: sch.AWSS3Config) -> S3ClientKwargs:
+    """Keyword arguments for a boto3 S3 client or an aioboto3 session that act with a storage config's identity.
+
+    Empty or missing keys fall back to the default boto3 credential chain (e.g. an ECS task role).
+    """
+    return S3ClientKwargs(
+        region_name=aws_s3_config.region,
+        aws_access_key_id=aws_s3_config.access_key or None,
+        aws_secret_access_key=aws_s3_config.secret_access_key or None,
+    )
 
 
 class ResultManager(ABC):
@@ -32,14 +62,33 @@ class ResultManager(ABC):
 
     @abstractmethod
     def delete_result(self) -> None:
+        """Delete the result file. A file that does not exist counts as deleted.
+
+        Raises
+        ------
+        errors.ResultDeleteError
+            If the file exists or may exist and could not be deleted.
+        """
         pass
 
     @abstractmethod
     async def adelete_result(self) -> None:
+        """Async version of delete_result, with the same contract."""
         pass
 
     @abstractmethod
     def stream_result(self):
+        """Generator that yields the result file in chunks.
+
+        Being a generator, it raises only once it is iterated, not when it is called.
+
+        Raises
+        ------
+        errors.ResultNotFoundError
+            If the result file does not exist.
+        errors.ResultStreamError
+            If the result file could not be read for any other reason.
+        """
         pass
 
     def get_stream_result_generator(self):
@@ -66,14 +115,10 @@ class LocalResultManager(ResultManager):
             os.remove(self.result_file_path)
             logger.info(f"Deleted file: {self.result_file_path}")
         except FileNotFoundError:
-            logger.warning(f"File not found: {self.result_file_path}")
-            # Decide: raise or ignore (already deleted is success?)
-        except PermissionError:
-            logger.error(f"Permission denied deleting file: {self.result_file_path}")
-            raise
+            logger.warning(f"File to delete was already gone: {self.result_file_path}")
         except Exception as e:
             logger.error(f"Error deleting file {self.result_file_path}: {str(e)}")
-            raise
+            raise errors.ResultDeleteError(f"Could not delete result file {self.result_file_path}: {e}") from e
 
     async def adelete_result(self) -> None:
         """Async wrapper to delete the result file."""
@@ -82,15 +127,14 @@ class LocalResultManager(ResultManager):
     def stream_result(self) -> Iterator:
         try:
             with open(self.result_file_path, "rb") as file:
-                yield from file
-        except FileNotFoundError:
-            logger.error(f"File not found: {self.result_file_path}")
-            # You can decide what to do in this case. Here we just return to stop the generator.
-            return
+                while chunk := file.read(STREAM_CHUNK_SIZE):
+                    yield chunk
+        except FileNotFoundError as e:
+            logger.warning(f"File not found: {self.result_file_path}")
+            raise errors.ResultNotFoundError(f"Result file not found: {self.result_file_path}") from e
         except Exception as e:
-            logger.error(f"Error opening file {self.result_file_path}: {str(e)}")
-            # You might want to handle other types of exceptions as well.
-            return
+            logger.error(f"Error reading file {self.result_file_path}: {str(e)}")
+            raise errors.ResultStreamError(f"Could not read result file {self.result_file_path}: {e}") from e
 
 
 class S3ResultManager(ResultManager):
@@ -109,25 +153,19 @@ class S3ResultManager(ResultManager):
         super().__init__(result_file_path=result_file_path)
         self.aws_s3_config = aws_s3_config
 
+    def _s3_client(self):
+        return boto3.client("s3", **get_s3_client_kwargs(self.aws_s3_config))
+
+    def _s3_session(self) -> aioboto3.Session:
+        return aioboto3.Session(**get_s3_client_kwargs(self.aws_s3_config))
+
     def get_result(self, max_file_size: int = constants.MAX_FILE_SIZE) -> pd.DataFrame:
         raise NotImplementedError("Synchronous get result not implemented for AWS S3.")
 
     async def aget_result(self, max_file_size: int = constants.MAX_FILE_SIZE) -> pd.DataFrame:
         """Retrieve the result from S3"""
         buffer = io.BytesIO()
-        # Static keys are optional: without them the default boto3 credential chain is used (e.g. an ECS task role)
-        aws_access_key_id = os.getenv("AWS_USER_ACCESS_KEY_ID") or None
-        aws_secret_access_key = os.getenv("AWS_USER_SECRET_ACCESS_KEY") or None
-        try:
-            region_name = os.environ["AWS_REGION"]
-        except KeyError as e:
-            raise errors.MissingEnvironmentVariable(f"Missing an AWS credential environment variable: {str(e)}")
-        session = aioboto3.Session(
-            aws_access_key_id=aws_access_key_id,
-            aws_secret_access_key=aws_secret_access_key,
-            region_name=region_name,
-        )
-        async with session.client("s3") as s3_client:
+        async with self._s3_session().client("s3") as s3_client:
             key, bucket = self.get_s3_info_from_filepath()
             response = await s3_client.head_object(Bucket=bucket, Key=key)
             file_size = response["ContentLength"]
@@ -139,57 +177,71 @@ class S3ResultManager(ResultManager):
 
     def delete_result(self):
         """Deletes a file from an S3 bucket."""
-        s3_client = boto3.client("s3")
-        s3_key, bucket_name = self.get_s3_info_from_filepath()
         try:
-            # Delete the file from S3
+            s3_key, bucket_name = self.get_s3_info_from_filepath()
+            s3_client = self._s3_client()
             response = s3_client.delete_object(Bucket=bucket_name, Key=s3_key)
-
-            # Log the result (Optional, for debugging purposes)
-            logger.info(f"File {s3_key} deleted successfully from bucket {bucket_name}.")
-            return response
-
+        except ClientError as e:
+            if _is_s3_missing_object(e):
+                logger.warning(f"File to delete was already gone: {self.result_file_path}")
+                return None
+            raise self._delete_error(e) from e
         except Exception as e:
-            logger.error(f"Error deleting file {s3_key} from bucket {bucket_name}: {e}")
-            return None
+            raise self._delete_error(e) from e
+        logger.info(f"File {s3_key} deleted successfully from bucket {bucket_name}.")
+        return response
 
     async def adelete_result(self):
-        s3_key, bucket_name = self.get_s3_info_from_filepath()
-        session = aioboto3.Session(
-            aws_access_key_id=self.aws_s3_config.access_key or None,
-            aws_secret_access_key=self.aws_s3_config.secret_access_key or None,
-            region_name=self.aws_s3_config.region,
-        )
-        async with session.client("s3") as s3_client:
-            try:
+        try:
+            s3_key, bucket_name = self.get_s3_info_from_filepath()
+            async with self._s3_session().client("s3") as s3_client:
                 response = await s3_client.delete_object(Bucket=bucket_name, Key=s3_key)
-                logger.info(f"File {s3_key} deleted successfully from bucket {bucket_name}.")
-                return response
-            except Exception as e:
-                logger.error(f"Error deleting file {s3_key} from bucket {bucket_name}: {e}")
+        except ClientError as e:
+            if _is_s3_missing_object(e):
+                logger.warning(f"File to delete was already gone: {self.result_file_path}")
                 return None
+            raise self._delete_error(e) from e
+        except Exception as e:
+            raise self._delete_error(e) from e
+        logger.info(f"File {s3_key} deleted successfully from bucket {bucket_name}.")
+        return response
+
+    def _delete_error(self, error: Exception) -> errors.ResultDeleteError:
+        logger.error(f"Error deleting file {self.result_file_path} from S3: {error}")
+        return errors.ResultDeleteError(f"Could not delete result file {self.result_file_path} from S3: {error}")
 
     def stream_result(self) -> Iterator:
         """Generator to stream a file from S3."""
-        chunk_size = 1024 * 1024
-        s3_key, bucket = self.get_s3_info_from_filepath()
+        file_stream = None
         try:
+            s3_key, bucket = self.get_s3_info_from_filepath()
             # Fetch the file from S3
-            s3_client = boto3.client("s3")
+            s3_client = self._s3_client()
             response = s3_client.get_object(Bucket=bucket, Key=s3_key)
             file_stream = response["Body"]
 
             # Read and yield chunks of the file
             while True:
-                chunk = file_stream.read(chunk_size)
+                chunk = file_stream.read(STREAM_CHUNK_SIZE)
                 if not chunk:
                     break
                 yield chunk
 
+        except ClientError as e:
+            if _is_s3_missing_object(e):
+                logger.warning(f"File not found in S3: {self.result_file_path}")
+                raise errors.ResultNotFoundError(f"Result file not found in S3: {self.result_file_path}") from e
+            raise self._stream_error(e) from e
         except Exception as e:
-            logger.error(f"Error fetching file {s3_key} from S3 bucket {bucket}: {e}")
-            # Handle error: You could raise an HTTPException or handle differently
-            return
+            raise self._stream_error(e) from e
+        finally:
+            # Also runs when the consumer stops early, so the HTTP connection goes back to the pool
+            if file_stream is not None:
+                file_stream.close()
+
+    def _stream_error(self, error: Exception) -> errors.ResultStreamError:
+        logger.error(f"Error fetching file {self.result_file_path} from S3: {error}")
+        return errors.ResultStreamError(f"Could not read result file {self.result_file_path} from S3: {error}")
 
     def get_s3_info_from_filepath(self) -> tuple[str, str]:
         logger.info("Here is the S3 filepath: %s", self.result_file_path)

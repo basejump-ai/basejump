@@ -347,7 +347,7 @@ async def setup_connection_assoc_table(
     except Exception as e:
         await db.rollback()
         logger.error("Create connection association tables error: %s", str(e))
-        raise e
+        raise
     finally:
         await session.close()
 

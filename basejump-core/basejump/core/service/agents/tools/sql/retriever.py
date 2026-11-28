@@ -20,6 +20,7 @@ from llama_index.vector_stores.redis.base import NO_DOCS
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from basejump.core.common.config.logconfig import set_logging
+from basejump.core.database.client.index import index_update_failed
 from basejump.core.database.crud import crud_connection, crud_table
 from basejump.core.database.manager import TableManager
 from basejump.core.database.vector.utils import get_vector_idx
@@ -100,7 +101,8 @@ vector_db_uuid: {str(vector_db_uuid)}
         # TODO: See if I need varying names for different databases
         func = self.get_sql_tables
         name = constants.get_sql_tables_tool_nm(conn_id=self.conn_id)
-        assert func.__name__ in name
+        if func.__name__ not in name:
+            raise errors.InvariantViolation(f"Tool name {name} should contain the function name {func.__name__}")
         tool_metadata = create_tool_metadata(
             fn=func,
             name=name,
@@ -293,31 +295,26 @@ Here is the prompt that needs to be broken out: \n\n\
 
     async def get_sql_tables_helper(self, inquiry: str, sql_retriever: SQLTableRetriever) -> list:
         query_bundle = QueryBundle(inquiry)
+        # A failed write to the index stays flagged until an update, index or reindex of the database succeeds.
+        # Until then the index may be missing tables, so it is not queried and a reindex is asked for instead.
+        if await index_update_failed(
+            redis_client_async=self.service_context.redis_client_async, vector_uuid=self.vector_uuid
+        ):
+            logger.warning(f"The last update of the index for vector {self.vector_uuid} failed, so it needs a reindex")
+            raise errors.SQLIndexError(constants.REINDEXING_DB_ERROR_MSG)
         try:
-            # TODO: See if there is something more efficient than checking this every time
-            index_update_error = await self.service_context.redis_client_async.hget(  # type: ignore
-                str(self.vector_uuid), enums.RedisHashKeys.DB_INDEX_UPDATE_STATUS_KEY.value
-            )
-            if index_update_error:
-                logger.error("Index update error: %s", index_update_error)
-                # TODO: This isn't resolving, but once triggered it is perpetually broken
-                # HACK: Commenting out for now
-                # raise Exception("Index update error")
             tables = await sql_retriever._aget_table_context(
                 query_bundle=query_bundle, relevance_threshold=RELEVANCE_THRESHOLD
             )
         except Exception as e:
             logger.error(e)
-            if isinstance(e, redis.exceptions.ResponseError) or NO_DOCS in str(e) or index_update_error:
-                if isinstance(e, redis.exceptions.ResponseError):
-                    logger.warning("Index not found: %s", str(e))
-                elif NO_DOCS in str(e):
-                    logger.warning("No docs found in index: %s", str(e))
-                elif index_update_error:
-                    logger.warning("Error found when updating DB index: %s", str(e))
-                raise errors.SQLIndexError(constants.REINDEXING_DB_ERROR_MSG)
+            if isinstance(e, redis.exceptions.ResponseError):
+                logger.warning("Index not found: %s", str(e))
+            elif NO_DOCS in str(e):
+                logger.warning("No docs found in index: %s", str(e))
             else:
-                raise e
+                raise
+            raise errors.SQLIndexError(constants.REINDEXING_DB_ERROR_MSG)
         if not tables:
             raise errors.NoRelevantTables(
                 """No relevant tables found for this question. Please rephrase your question and try again \

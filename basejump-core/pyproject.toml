@@ -17,7 +17,10 @@ dependencies = [
     # Analysis/Transformation
     "numpy>=1.25.2,<2.0.0",
     "pandas>=2.0.3,<3.0.0",
-    "sqlmesh>=0.174.0",
+    # sqlmesh pins sqlglot; 0.215.0 is the first release whose pin allows sqlglot 27.10.0
+    "sqlmesh>=0.215.0",
+    # The read-only SQL check needs expression classes that sqlglot added up to 27.10.0 (exp.Revoke)
+    "sqlglot>=27.10.0",
 
     # AWS
     "aioboto3>=13.2.0",

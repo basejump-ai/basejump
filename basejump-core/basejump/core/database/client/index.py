@@ -16,11 +16,38 @@ from basejump.core.database.crud import crud_connection, crud_table
 from basejump.core.database.manager import TableManager
 from basejump.core.database.session import LocalSession
 from basejump.core.database.vector.utils import get_index_name
-from basejump.core.models import constants, enums
+from basejump.core.models import constants, enums, errors
 from basejump.core.models import schemas as sch
 from basejump.core.models.ai.catalog import AICatalog
 
 logger = set_logging(handler_option="stream", name=__name__)
+
+
+# The DB_INDEX_UPDATE_STATUS_KEY field of the vector_uuid hash flags a database whose vector index may be missing
+# tables because writing to it failed. It holds ERROR_UPDATING_DB_INDEX while flagged and is absent otherwise, so a
+# database that never had a failed update reads as healthy.
+async def mark_index_update_failed(redis_client_async: RedisAsync, vector_uuid: uuid.UUID) -> None:
+    await redis_client_async.hset(  # type: ignore
+        str(vector_uuid),
+        enums.RedisHashKeys.DB_INDEX_UPDATE_STATUS_KEY.value,
+        enums.RedisValues.ERROR_UPDATING_DB_INDEX.value,
+    )
+
+
+async def clear_index_update_failed(redis_client_async: RedisAsync, vector_uuid: uuid.UUID) -> None:
+    await redis_client_async.hdel(  # type: ignore
+        str(vector_uuid), enums.RedisHashKeys.DB_INDEX_UPDATE_STATUS_KEY.value
+    )
+
+
+async def index_update_failed(redis_client_async: RedisAsync, vector_uuid: uuid.UUID) -> bool:
+    """Whether the last write to the database's vector index failed and no write since has succeeded"""
+    status = await redis_client_async.hget(  # type: ignore
+        str(vector_uuid), enums.RedisHashKeys.DB_INDEX_UPDATE_STATUS_KEY.value
+    )
+    if isinstance(status, bytes):
+        status = status.decode("utf-8")
+    return status == enums.RedisValues.ERROR_UPDATING_DB_INDEX.value
 
 
 class DBTableIndexer:
@@ -42,7 +69,8 @@ class DBTableIndexer:
         self.db_uuid = db_uuid
         self.embedding_model_info = embedding_model_info
         self.vector_uuid = vector_uuid or uuid.uuid4()
-        assert vector_database_vendor
+        if not vector_database_vendor:
+            raise errors.InvariantViolation("A vector database vendor is required")
         self.vector_database_vendor = vector_database_vendor
         self.vector_datasource_type = enums.VectorSourceType.TABLE
         self.index_name = get_index_name(client_id=self.client_id) if not index_name else index_name
@@ -136,13 +164,11 @@ class DBTableIndexer:
             logger.error("Error in _update_index %s", str(e))
             update_nodes_error = True
         if update_nodes_error:
-            # TODO: This seems backwards, the hash key should likely be provided first
-            await redis_client_async.hset(  # type: ignore
-                str(self.vector_uuid),
-                enums.RedisHashKeys.DB_INDEX_UPDATE_STATUS_KEY.value,
-                enums.RedisValues.ERROR_UPDATING_DB_INDEX.value,
-            )
+            await mark_index_update_failed(redis_client_async=redis_client_async, vector_uuid=self.vector_uuid)
             raise Exception("Error when updating Redis index")
+        # Cleared only after every node is written, so an index being rebuilt after a failure reads as broken until
+        # the rebuild is complete
+        await clear_index_update_failed(redis_client_async=redis_client_async, vector_uuid=self.vector_uuid)
 
 
 async def index_db(
@@ -192,16 +218,16 @@ async def index_db(
             await db.rollback()
             logger.error("Upload tables error!")
             logger.error(e)
-            raise e
+            raise
         finally:
             await session.close()
     except AssertionError as e:
         logger.error("Error indexing database: %s", str(e))
-        raise e
+        raise
         # TODO: This can likely be improved with pub/sub or something else
     except Exception as e:
         logger.error("Error indexing database: %s", str(e))
-        raise e
+        raise
     return sch.IndexedTables(
         index_name=index_db_tables.index_name, vector_uuid=index_db_tables.vector_uuid, tables=tables
     )
@@ -220,48 +246,57 @@ async def reindex_db(
     embedding_model_info: sch.EmbeddingModelInfo,
     sql_engine: AsyncEngine,
 ) -> sch.IndexedTables:
+    """Rebuild the vector index for a database, indexing its tables from scratch if none are stored yet.
+
+    Any error is logged and re-raised, so a failed reindex never reports success.
+    """
+    # Check if tables already exist in the DB
+    session = LocalSession(client_id=client_user.client_id, engine=sql_engine)
+    db = await session.open()
     try:
-        # Check if tables already exist in the DB
-        session = LocalSession(client_id=client_user.client_id, engine=sql_engine)
-        db = await session.open()
-        try:
-            db_tables = await crud_table.get_tables_using_db_id(db=db, db_id=db_id, get_columns=True)
-            tables_base = [sch.GetSQLTable.from_orm(table) for table in db_tables]
-            tables = await db_utils.process_db_tables(tables=tables_base)
-            index_db_tables = DBTableIndexer(
-                client_id=client_user.client_id,
-                client_uuid=client_user.client_uuid,
-                vector_uuid=vector_uuid,
+        db_tables = await crud_table.get_tables_using_db_id(db=db, db_id=db_id, get_columns=True)
+        tables_base = [sch.GetSQLTable.from_orm(table) for table in db_tables]
+        tables = await db_utils.process_db_tables(tables=tables_base)
+        index_db_tables = DBTableIndexer(
+            client_id=client_user.client_id,
+            client_uuid=client_user.client_uuid,
+            vector_uuid=vector_uuid,
+            db_uuid=db_uuid,
+            index_name=index_name,
+            embedding_model_info=embedding_model_info,
+        )
+        if not db_tables:
+            logger.info("No tables found. Creating tables and reindexing.")
+            # index_db raises errors.NoTablesFound when the database itself has no tables
+            indexed_tables = await index_db(
+                index_db_tables=index_db_tables,
+                conn_params=conn_params,
+                client_user=client_user,
+                db_id=db_id,
+                conn_id=conn_id,
                 db_uuid=db_uuid,
-                index_name=index_name,
-                embedding_model_info=embedding_model_info,
+                small_model_info=small_model_info,
+                redis_client_async=redis_client_async,
+                sql_engine=sql_engine,
             )
-            if not db_tables:
-                logger.info("No tables found. Creating tables and reindexing.")
-                await index_db(
-                    index_db_tables=index_db_tables,
-                    conn_params=conn_params,
-                    client_user=client_user,
-                    db_id=db_id,
-                    conn_id=conn_id,
-                    db_uuid=db_uuid,
-                    small_model_info=small_model_info,
-                    redis_client_async=redis_client_async,
-                    sql_engine=sql_engine,
-                )
-            else:
-                logger.info("Started reindexing the DB")
-                for table in tables:
-                    table_info = TableManager.format_table_info(table=table)
-                    table.table_info = table_info
-                await index_db_tables.create_index(tables=tables, redis_client_async=redis_client_async)
-        except Exception as e:
-            logger.error(str(e))
-            raise e
-        finally:
-            await session.close()
+            tables = indexed_tables.tables
+        else:
+            logger.info("Started reindexing the DB")
+            for table in tables:
+                table_info = TableManager.format_table_info(table=table)
+                table.table_info = table_info
+            await index_db_tables.create_index(tables=tables, redis_client_async=redis_client_async)
     except Exception as e:
-        logger.error(str(e))
+        logger.error("Error reindexing database: %s", str(e))
+        # A reindex runs because the index is broken or missing, so a failed one leaves it flagged for another try.
+        # Flagging is best effort so that the reindex error, not a Redis error, is what the caller sees.
+        try:
+            await mark_index_update_failed(redis_client_async=redis_client_async, vector_uuid=vector_uuid)
+        except Exception as mark_error:
+            logger.warning(f"Could not flag the index for vector {vector_uuid} as broken: {mark_error}")
+        raise
+    finally:
+        await session.close()
     return sch.IndexedTables(
         index_name=index_db_tables.index_name, vector_uuid=index_db_tables.vector_uuid, tables=tables
     )

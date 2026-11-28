@@ -1,0 +1,243 @@
+"""Checks that SQL is a single read-only query before it is run against a client database.
+
+The check parses the SQL with sqlglot and fails closed: anything that cannot be parsed, or that is not
+exactly one SELECT-style query with no write, DDL or session-changing node anywhere in its tree, is rejected.
+It is a static check of the SQL text and does not replace connecting with a read-only database role.
+"""
+
+from typing import Optional
+
+import sqlglot
+from sqlglot import errors as sqlglot_errors
+from sqlglot import exp
+from sqlglot.dialects.dialect import Dialect
+from sqlglot.dialects.mysql import MySQL
+from sqlglot.dialects.snowflake import Snowflake
+
+from basejump.core.models import enums, errors
+
+# Root node types that are queries. Parenthesised queries (exp.Subquery) are unwrapped before this check.
+_QUERY_ROOT_TYPES: tuple[type[exp.Expression], ...] = (exp.Select, exp.SetOperation)
+
+# Nodes that write data, change the schema, change session or transaction state, or that sqlglot could not
+# understand (exp.Command). Any of these anywhere in the tree rejects the query.
+_FORBIDDEN_NODE_TYPES: tuple[type[exp.Expression], ...] = (
+    exp.DML,  # INSERT, UPDATE, DELETE, MERGE, COPY
+    exp.DDL,  # CREATE and friends
+    exp.Insert,
+    exp.Update,
+    exp.Delete,
+    exp.Merge,
+    exp.Copy,
+    exp.Create,
+    exp.Drop,
+    exp.Alter,
+    exp.TruncateTable,
+    exp.Comment,
+    exp.Grant,
+    exp.Revoke,
+    exp.Into,  # SELECT ... INTO creates a table or writes to variables or files
+    exp.Lock,  # SELECT ... FOR UPDATE / FOR SHARE
+    exp.Set,
+    exp.Use,
+    exp.Transaction,
+    exp.Commit,
+    exp.Rollback,
+    exp.Command,
+    exp.Describe,
+    exp.Show,
+    exp.Analyze,
+    exp.Cache,
+    exp.Uncache,
+    exp.Refresh,
+    exp.LoadData,
+    exp.Kill,
+    exp.Pragma,
+    exp.Declare,
+    exp.Summarize,
+    exp.Export,
+    exp.Put,
+    exp.Get,
+)
+
+# Built-in functions that run SQL passed in as a string, or that change server or session state, even though
+# they are called from a SELECT. This is a best-effort list of well-known built-ins, not a complete one:
+# user-defined functions can do anything their owner allows.
+_FORBIDDEN_FUNCTIONS = frozenset(
+    {
+        # SQL Server: run a statement on a linked or ad hoc server
+        "openquery",
+        "openrowset",
+        "opendatasource",
+        # Postgres: run a statement given as text
+        "dblink",
+        "dblink_exec",
+        "dblink_open",
+        "dblink_send_query",
+        "query_to_xml",
+        "query_to_xmlschema",
+        "query_to_xml_and_xmlschema",
+        # Postgres: change sequences, settings, backends or large objects
+        "nextval",
+        "setval",
+        "set_config",
+        "pg_terminate_backend",
+        "pg_cancel_backend",
+        "pg_reload_conf",
+        "pg_rotate_logfile",
+        "lo_import",
+        "lo_export",
+        "lo_unlink",
+        "lo_creat",
+        "lo_create",
+        "lo_from_bytea",
+        "lo_put",
+        "lo_truncate",
+        "lo_truncate64",
+        "lowrite",
+        # Postgres: take or release advisory locks, which can block other sessions
+        "pg_advisory_lock",
+        "pg_advisory_lock_shared",
+        "pg_advisory_xact_lock",
+        "pg_advisory_xact_lock_shared",
+        "pg_try_advisory_lock",
+        "pg_try_advisory_lock_shared",
+        "pg_try_advisory_xact_lock",
+        "pg_try_advisory_xact_lock_shared",
+        "pg_advisory_unlock",
+        "pg_advisory_unlock_shared",
+        "pg_advisory_unlock_all",
+        # Postgres: notify listeners, write to the WAL, reset statistics, or manage replication and backups
+        "pg_notify",
+        "pg_logical_emit_message",
+        "pg_stat_reset",
+        "pg_stat_reset_shared",
+        "pg_stat_statements_reset",
+        "pg_switch_wal",
+        "pg_create_restore_point",
+        "pg_promote",
+        "pg_create_physical_replication_slot",
+        "pg_create_logical_replication_slot",
+        "pg_drop_replication_slot",
+        "pg_replication_slot_advance",
+        "pg_logical_slot_get_changes",
+        "pg_logical_slot_get_binary_changes",
+        "pg_backup_start",
+        "pg_backup_stop",
+        "pg_start_backup",
+        "pg_stop_backup",
+        # MySQL: take or release named locks
+        "get_lock",
+        "release_lock",
+        "release_all_locks",
+        # SQL Server: NEXT VALUE FOR advances a sequence
+        "next_value_for",
+        # Snowflake: cancel or abort other work
+        "system$cancel_all_queries",
+        "system$cancel_query",
+        "system$abort_session",
+        "system$abort_transaction",
+        # Snowflake: change pipes, tasks or account settings
+        "system$pipe_force_resume",
+        "system$task_dependents_enable",
+        "system$user_task_cancel_ongoing_executions",
+        "system$enable_behavior_change_bundle",
+        "system$disable_behavior_change_bundle",
+        "system$global_account_set_parameter",
+    }
+)
+
+
+def _parse(sql_query: str, sqlglot_dialect: str) -> list[exp.Expression]:
+    try:
+        statements = sqlglot.parse(sql_query, dialect=sqlglot_dialect)
+    except (sqlglot_errors.ParseError, sqlglot_errors.TokenError) as e:
+        raise errors.ReadOnlySQLError(f"The query could not be parsed: {str(e)[:1000]}") from e
+    # Empty statements, such as the one after a trailing semicolon, parse to None or to a bare semicolon
+    return [
+        statement for statement in statements if statement is not None and not isinstance(statement, exp.Semicolon)
+    ]
+
+
+def _is_dialect(sqlglot_dialect: str, dialect_type: type[Dialect]) -> bool:
+    """Whether the dialect is dialect_type or one that sqlglot derives from it."""
+    return isinstance(Dialect.get_or_raise(sqlglot_dialect), dialect_type)
+
+
+def _check_comments(sql_query: str, sqlglot_dialect: str) -> None:
+    """Reject text that MySQL runs as SQL but sqlglot treats as a comment: executable comments (/*! ... */ and
+    /*M! ... */), and anything after a -- that is not followed by whitespace.
+
+    Only MySQL and the dialects sqlglot derives from it are checked: elsewhere these are ordinary comments.
+    """
+    if not _is_dialect(sqlglot_dialect, MySQL):
+        return
+    try:
+        tokens = sqlglot.tokenize(sql_query, dialect=sqlglot_dialect)
+    except sqlglot_errors.TokenError as e:
+        raise errors.ReadOnlySQLError(f"The query could not be parsed: {str(e)[:1000]}") from e
+    for token in tokens:
+        for comment in token.comments or []:
+            # The token keeps only the text inside the comment, so look in the SQL for the opening /* to
+            # tell /*! from a line comment such as "-- !" or a block comment such as "/* ! */"
+            if comment.startswith(("!", "M!")) and f"/*{comment}" in sql_query:
+                raise errors.ReadOnlySQLError("Executable comments (/*! ... */) are not allowed.")
+            # MySQL starts a comment at -- only when whitespace or a control character follows. Otherwise it
+            # reads two minus signs and runs the rest of the line, which sqlglot has dropped as a comment.
+            if comment and not (comment[0].isspace() or ord(comment[0]) < 32) and f"--{comment}" in sql_query:
+                raise errors.ReadOnlySQLError(
+                    "A -- comment must be followed by a space; without one MySQL runs the rest of the line."
+                )
+
+
+def _function_name(node: exp.Func) -> str:
+    if isinstance(node, exp.Anonymous):
+        return node.name.lower()
+    return node.sql_name().lower()
+
+
+def _is_snowflake_nextval(node: exp.Expression) -> bool:
+    """Whether the node is Snowflake's seq.NEXTVAL, which advances a sequence but parses as a column."""
+    if isinstance(node, exp.Column):
+        return bool(node.table) and node.name.lower() == "nextval"
+    if isinstance(node, exp.Dot):
+        return node.name.lower() == "nextval"
+    return False
+
+
+def ensure_read_only_sql(sql_query: str, sqlglot_dialect: str) -> exp.Expression:
+    """Raise errors.ReadOnlySQLError unless sql_query is exactly one read-only query.
+
+    Returns the parsed query so callers can reuse it.
+    """
+    _check_comments(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
+    statements = _parse(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
+    if not statements:
+        raise errors.ReadOnlySQLError("No SQL statement was found.")
+    if len(statements) > 1:
+        raise errors.ReadOnlySQLError(f"Found {len(statements)} statements; only one statement can be run.")
+    statement = statements[0]
+
+    root = statement
+    while isinstance(root, exp.Subquery):
+        root = root.this
+    if not isinstance(root, _QUERY_ROOT_TYPES):
+        raise errors.ReadOnlySQLError(f"The statement is not a SELECT query (it parsed as {statement.key.upper()}).")
+
+    is_snowflake = _is_dialect(sqlglot_dialect, Snowflake)
+    for node in statement.walk():
+        if isinstance(node, _FORBIDDEN_NODE_TYPES):
+            raise errors.ReadOnlySQLError(f"The query contains a {node.key.upper()} operation.")
+        if isinstance(node, exp.Func) and _function_name(node) in _FORBIDDEN_FUNCTIONS:
+            raise errors.ReadOnlySQLError(f"The function {_function_name(node)} is not allowed.")
+        if is_snowflake and _is_snowflake_nextval(node):
+            raise errors.ReadOnlySQLError("Reading NEXTVAL from a sequence is not allowed.")
+    return statement
+
+
+def ensure_read_only_client_sql(sql_query: str, database_type: Optional[enums.DatabaseType]) -> exp.Expression:
+    """Raise errors.ReadOnlySQLError unless sql_query is exactly one read-only query for this database type."""
+    sqlglot_dialect = enums.DB_TYPE_TO_SQLGLOT_DIALECT_LKUP.get(database_type)  # type: ignore[arg-type]
+    if sqlglot_dialect is None:
+        raise errors.ReadOnlySQLError(f"Read-only checks are not supported for database type {database_type}.")
+    return ensure_read_only_sql(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)

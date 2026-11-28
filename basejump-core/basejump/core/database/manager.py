@@ -125,7 +125,8 @@ class TableManager:
         return tables_list
 
     def get_schema_table_names(self, inspector_callable: Callable) -> list[sch.SQLTable]:
-        assert self.schemas
+        if not self.schemas:
+            raise errors.InvariantViolation("get_schema_table_names needs at least one schema")
         schema_tables = []
         for schema in self.schemas:
             logger.debug("Getting schema table names for the following schema: %s", schema)
@@ -173,7 +174,7 @@ class TableManager:
                 table_info = self.get_single_table_info_wrapper(table=table, inspector=inspector)
         except Exception as e:
             logger.error("Error in get_table_info %s", str(e))
-            raise e
+            raise
 
         return table_info
 
@@ -366,7 +367,7 @@ class TableManager:
                         logger.debug("Table profiling result: %s", result)
                 except Exception as exc:
                     logger.error("Error when running table profiling in threads: %s", str(exc))
-                    raise exc
+                    raise
                 else:
                     table_results.append(result)
 
@@ -407,23 +408,16 @@ class TableManager:
                 raise errors.InvalidJinjaBraceCount
         curly_brace_starting_idx = string_to_validate.find("{")
         if curly_brace_starting_idx != -1:
-            try:
-                assert string_to_validate[curly_brace_starting_idx + 1] == "{"
-            except (AssertionError, IndexError):
+            # Slices return "" past the end of the string, which fails these checks as intended
+            after_brace = string_to_validate[curly_brace_starting_idx + 1 :]  # noqa
+            if after_brace[:1] != "{":
                 raise errors.InvalidJinjaStartingBrace
-            try:
-                assert string_to_validate[curly_brace_starting_idx + 2] not in [
-                    "{",
-                    "}",
-                ]
-            except (AssertionError, IndexError):
+            if after_brace[1:2] in ["", "{", "}"]:
                 raise errors.InvalidJinjaContent
             cls.validate_jinja_braces(string_to_validate[curly_brace_starting_idx + 2 :], False)  # noqa
         curly_brace_ending_idx = string_to_validate.find("}")
         if curly_brace_ending_idx != -1:
-            try:
-                assert string_to_validate[curly_brace_ending_idx + 1] == "}"
-            except (AssertionError, IndexError):
+            if string_to_validate[curly_brace_ending_idx + 1 :][:1] != "}":  # noqa
                 raise errors.InvalidJinjaEndingBrace
             cls.validate_jinja_braces(string_to_validate[curly_brace_ending_idx + 2 :], False)  # noqa
         return True
@@ -441,14 +435,13 @@ class TableManager:
             # Find the variables used in the template
             variables = meta.find_undeclared_variables(parsed_content)
             # Assert all the variables are defined
-            try:
-                assert len(set(schema.jinja_values.keys()) & variables) == len(variables)
-            except AssertionError:
+            if len(set(schema.jinja_values.keys()) & variables) != len(variables):
                 raise errors.MissingJinjaKey
 
     async def validate_schemas(self) -> list[sch.DBSchema]:
         # Validate the jinja is correctly formatted
-        assert self.conn_params.schemas
+        if not self.conn_params.schemas:
+            raise errors.InvariantViolation("validate_schemas needs conn_params.schemas to be set")
         schema_nms = " ".join([schema.schema_nm for schema in self.conn_params.schemas])
         self.validate_jinja_braces(string_to_validate=schema_nms)
         # Validate all of the keys exist

@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Optional, Union
 
 from basejump.core.common.config.logconfig import set_logging
-from basejump.core.models import constants
+from basejump.core.models import constants, errors
 from basejump.core.models import schemas as sch
 from basejump.core.models.models import Base
 
@@ -72,7 +72,8 @@ def add_message_context(
     if result_uuid:
         content += f"{constants.VISUAL_RESULT_UUID} {str(result_uuid)}"
     if visual_json:
-        assert result_uuid, "Visual JSON needs to be associated with a result"
+        if not result_uuid:
+            raise errors.InvariantViolation("Visual JSON needs to be associated with a result")
         content += f"{constants.VISUAL_CONFIG}"
         visual_info = extract_visual_info(visual_json=visual_json)
         content += visual_info
@@ -130,13 +131,17 @@ def fuzzify_filter_value(value):
     return final_value
 
 
-def get_query_column_values(query_result: sch.QueryResultDF) -> list:
-    """Get a list of values based on a column"""
-    try:
-        return query_result.output_df.iloc[:, 0].to_list()
-    except Exception as e:
-        logger.error("Issue with getting dataframe values: %s", str(e))
+def get_query_column_values(query_result: sch.QueryResultDF, column_index: int = 0) -> list:
+    """Get the values of one column of a query result, the first column unless another position is given.
+
+    The column is picked by position, not by name, so it works when names repeat or the database changed
+    their case. A result with no rows or no columns gives an empty list. Any other problem with the result,
+    such as a position past the last column, is raised.
+    """
+    output_df = query_result.output_df
+    if len(output_df.columns) == 0:
         return []
+    return output_df.iloc[:, column_index].to_list()
 
 
 async def process_db_tables(

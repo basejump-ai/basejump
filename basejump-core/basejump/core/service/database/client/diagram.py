@@ -140,7 +140,7 @@ the AI to process them in chunks"""
             diagram_code = await self.paginate_mermaid_code()
         except Exception as e:
             logger.error(str(e))
-            raise e
+            raise
         # Update the database with the diagram
         try:
             update_vector = sch.UpdateVector(
@@ -155,5 +155,5 @@ the AI to process them in chunks"""
             )
         except Exception as e:
             logger.error(str(e))
-            raise e
+            raise
         return diagram_code

@@ -7,9 +7,11 @@ from llama_index.core.tools.function_tool import create_tool_metadata
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from basejump.core.common.config.logconfig import set_logging
-from basejump.core.database.client.query import TIMEOUT, ClientQueryRecorder
+from basejump.core.database.client import read_only
+from basejump.core.database.client.query import ClientQueryRecorder
 from basejump.core.database.connector import POOL_TIMEOUT
 from basejump.core.database.crud import crud_result
+from basejump.core.database.manager import TableManager
 from basejump.core.database.result import store
 from basejump.core.models import constants, enums, errors
 from basejump.core.models import schemas as sch
@@ -85,7 +87,8 @@ class SQLRunnerTool(BaseTool):
         func = self.run_sql
 
         name = constants.get_sql_execution_tool_nm(conn_id=self.conn_id)
-        assert func.__name__ in name
+        if func.__name__ not in name:
+            raise errors.InvariantViolation(f"SQL execution tool name {name} must contain {func.__name__}")
         tool_metadata = create_tool_metadata(
             fn=func,
             name=name,
@@ -275,20 +278,42 @@ After reviewing, run this tool again to run your original or updated SQL query."
         await self._check_semantic_cache(sql_query)
         return None
 
+    def _check_read_only(self, sql_query: str) -> Optional[str]:
+        """Return a message for the LLM if the SQL, once its jinja is rendered, is not a single read-only query.
+
+        ClientQueryRunner enforces the same check before anything is run, so this is not the only guard. Running
+        it first keeps the validator from running its own queries for SQL that will be rejected anyway.
+        """
+        try:
+            rendered_sql_query = TableManager.render_query_jinja(jinja_str=sql_query, schemas=self.schemas)
+        except Exception as e:
+            # ClientQueryRunner renders and checks again, and a render error is reported to the LLM from there
+            logger.warning("Could not render the SQL query jinja before the read-only check: %s", str(e))
+            return None
+        try:
+            read_only.ensure_read_only_sql(sql_query=rendered_sql_query, sqlglot_dialect=self.sqlglot_dialect)
+        except errors.ReadOnlySQLError as e:
+            logger.error("Rejected SQL query that is not read-only: %s", str(e))
+            self.sql_query_created = False
+            return str(e)
+        return None
+
     async def _run_sql(self, sql_query: str) -> str:
-        # TODO: Ensure only select statements are used
         # NOTE: Need to save the chat history at this point so the report history has a reference
 
         try:
-            async with asyncio.timeout(TIMEOUT):
-                logger.info("Running AI SQL query: %s", sql_query)
-                query_result_str = await self.run_ai_sql_query(sql_query=sql_query)
-        except TimeoutError:
-            error_msg = f"SQL query took longer to execute than the max {TIMEOUT/60} minute time out limit."
-            logger.error(error_msg)
+            logger.info("Running AI SQL query: %s", sql_query)
+            query_result_str = await self.run_ai_sql_query(sql_query=sql_query)
+        except sch.SQLTimeoutError as e:
+            # The query's own time limit, which has already cancelled the statement on the client database
+            logger.error(str(e))
             await self.db.rollback()
-            raise sch.SQLTimeoutError(error_msg)
+            raise
         except errors.AbortMultipartUpload as e:
+            return str(e)
+        except errors.ReadOnlySQLError as e:
+            logger.error("Rejected SQL query that is not read-only: %s", str(e))
+            self.sql_query_created = False
             return str(e)
         except Exception as e:
             # TODO: Improve the debugging
@@ -310,6 +335,11 @@ Connection timed out. Please try again."""
 
     async def run_sql(self, sql_query: str) -> str:
         logger.info("Here is the SQL query trying to be ran: %s", sql_query)
+
+        # Only a single read-only query may reach the client database
+        msg = self._check_read_only(sql_query)
+        if msg:
+            return msg
 
         # Verify the SQL query is correct
         msg = await self._verify_sql_query(sql_query)
@@ -366,7 +396,8 @@ Connection timed out. Please try again."""
         await handler.send_api_message()
         logger.info("Completed running the SQL query")
         # TODO: Consider creating a class with these result handling functions
-        assert isinstance(query_result, sch.QueryResult)
+        if not isinstance(query_result, sch.QueryResult):
+            raise errors.InvariantViolation(f"Expected a QueryResult, got {type(query_result)}")
         query_result_str = get_sql_result_prompt(
             db_id=self.db_id, conn_id=self.conn_id, query_result=query_result, use_docs=self.use_docs
         )

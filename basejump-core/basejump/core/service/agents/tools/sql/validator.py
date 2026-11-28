@@ -20,6 +20,10 @@ from basejump.core.service.agents.tools.sql.parser import SQLParser
 logger = set_logging(handler_option="stream", name=__name__)
 
 
+class _FilterMismatch(Exception):
+    """Raised inside SQLValidator when a WHERE clause filter value does not match the database values."""
+
+
 class SQLValidator:
     def __init__(
         self,
@@ -169,7 +173,8 @@ table, but you miscapitalized it/them: {", ".join(miscapitalized_columns)}'
             logger.info("Found verified similar SQL Query from semantic cache")
         else:
             # If it's not identical after checking the WHERE clause, then it is not verified
-            assert self.chat_metadata.semcache_response
+            if not self.chat_metadata.semcache_response:
+                raise errors.InvariantViolation("check_query_where_clause needs a semantic cache response")
             self.chat_metadata.semcache_response.verified = False
 
     async def _extend_db_columns(self, columns: list[sch.DBColumn]) -> None:
@@ -196,7 +201,8 @@ table, but you miscapitalized it/them: {", ".join(miscapitalized_columns)}'
     async def _get_db_column_filters(self, column: sch.DBColumn, db_column: sch.DBColumn):
         # Do a fuzzy match to find similar values
         tbl_name = db_utils.get_table_name_from_column(column=column)
-        assert column.column_w_func, "This should be populated. Check your code and fix."
+        if not column.column_w_func:
+            raise errors.InvariantViolation("column_w_func needs to be populated before getting column filters")
         # Get distinct values
         ast = exp.select(column.column_w_func).from_(tbl_name)
         # Loop through filters and create a like
@@ -239,6 +245,12 @@ table, but you miscapitalized it/them: {", ".join(miscapitalized_columns)}'
         # Add results to db_column.filters
         db_column.filters = db_utils.get_query_column_values(query_result=query_result)
 
+    @staticmethod
+    def _get_filter_pattern(filter_value: str) -> re.Pattern[str]:
+        """Pattern for a whole database value: % stands for any run of characters, everything else is literal."""
+        literal_parts = [re.escape(part) for part in str(filter_value).split("%")]
+        return re.compile(".*".join(literal_parts), flags=re.DOTALL)
+
     def _compare_column_filters(self, llm_feedback: str, column: sch.DBColumn, db_column: sch.DBColumn):
         # Compare the filters - verify that it choose one of the columns in the table or used fuzzy match
         db_filters_ct = len(db_column.filters)
@@ -259,14 +271,15 @@ table, but you miscapitalized it/them: {", ".join(miscapitalized_columns)}'
                     attempted_fuzzy_match = False
                     if "%" in filter_:
                         attempted_fuzzy_match = True
-                    match = False
-                    for db_filter in db_column.filters:
-                        # Replace any % with a .* greedy search
-                        regexed_filter = filter_.replace("%", ".*")
-                        if re.fullmatch(regexed_filter, db_filter):
-                            match = True
-                    assert match
-            except AssertionError:
+                    filter_pattern = self._get_filter_pattern(filter_value=filter_)
+                    # A NULL in the database matches no filter value, the same as in SQL
+                    match = any(
+                        db_filter is not None and filter_pattern.fullmatch(str(db_filter))
+                        for db_filter in db_column.filters
+                    )
+                    if not match:
+                        raise _FilterMismatch
+            except _FilterMismatch:
                 column_str = db_utils.get_column_str(column=column)
                 # TODO: Clean up, not very DRY
                 if attempted_fuzzy_match:
@@ -300,8 +313,9 @@ format: {db_col_filters}\n"""
             # Values must match exactly
             try:
                 for filter_ in column.filters:
-                    assert filter_ in db_column.filters
-            except AssertionError:
+                    if filter_ not in db_column.filters:
+                        raise _FilterMismatch
+            except _FilterMismatch:
                 logger.error("The column that failed was %s", filter_)
                 logger.error("Here are the column filters %s", column.filters)
                 logger.error("Here are the DB column filters %s", db_column.filters)

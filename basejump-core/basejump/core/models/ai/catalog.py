@@ -11,7 +11,7 @@ from llama_index.llms.bedrock_converse import BedrockConverse
 from llama_index.llms.openai import OpenAIResponses
 
 from basejump.core.common.config.logconfig import set_logging
-from basejump.core.models import enums
+from basejump.core.models import enums, errors
 from basejump.core.models import schemas as sch
 
 logger = set_logging(handler_option="stream", name=__name__)
@@ -55,7 +55,8 @@ class AICatalog:
         The embedding model you want to use throughout the app.
         Azure OpenAI and AWS Bedrock (Cohere Embed v4) embeddings are supported.
         """
-        assert model_info.endpoint_info, "Missing endpoint info - the pydantic schema should be validating this"
+        if model_info.endpoint_info is None:
+            raise errors.InvariantViolation("Missing endpoint info - the pydantic schema should be validating this")
         if isinstance(model_info, sch.AWSModelInfo):
             return self.get_aws_embedding_model(model_info=model_info)
         elif isinstance(model_info, sch.AzureModelInfo):
@@ -72,7 +73,8 @@ class AICatalog:
 
     def get_aws_embedding_model(self, model_info: sch.AWSModelInfo) -> BaseEmbedding:
         """A Bedrock embedding model. Without static keys, the default boto3 credential chain is used."""
-        assert model_info.endpoint_info, "Missing endpoint info - the pydantic schema should be validating this"
+        if model_info.endpoint_info is None:
+            raise errors.InvariantViolation("Missing endpoint info - the pydantic schema should be validating this")
         # Imported here so deployments that only use Azure don't need the Bedrock embeddings package installed
         from llama_index.embeddings.bedrock import BedrockEmbedding
 
@@ -87,7 +89,8 @@ class AICatalog:
 
     def get_aws_llm(self, model_info: sch.AWSModelInfo) -> FunctionCallingLLM:
         """A Bedrock LLM. Without static keys, the default boto3 credential chain is used."""
-        assert model_info.endpoint_info, "Missing endpoint info - the pydantic schema should be validating this"
+        if model_info.endpoint_info is None:
+            raise errors.InvariantViolation("Missing endpoint info - the pydantic schema should be validating this")
         return BedrockConverse(
             model=model_info.model_id,
             max_tokens=model_info.max_tokens,
@@ -98,7 +101,8 @@ class AICatalog:
         )
 
     def get_azure_llm(self, model_info: sch.AzureModelInfo) -> FunctionCallingLLM:
-        assert model_info.endpoint_info, "Missing endpoint info - the pydantic schema should be validating this"
+        if model_info.endpoint_info is None:
+            raise errors.InvariantViolation("Missing endpoint info - the pydantic schema should be validating this")
         if model_info.model_name == enums.AIModelSchema.GPT6_ASTRA:
             # gpt-6-astra only supports function tools through the Responses API, not /chat/completions.
             # Azure's v1 endpoint is OpenAI-compatible, so the deployment name is passed as the model.
