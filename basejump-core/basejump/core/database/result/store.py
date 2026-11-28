@@ -470,7 +470,9 @@ class S3ResultStore(ResultStore):
             # buffer.tell() trails the text wrapper by at most its small internal buffer, so this check is cheap
             if self.uploaded_bytes + buffer.tell() > self.upload_limit_bytes:
                 self.abort_upload(s3_file_key=file_info.file_name)
-            if buffer.tell() >= self.next_part_size:
+            # Parts wait for the preview, which is cut from the buffer at row 100 and needs the header and every
+            # row so far. A result that ends before then goes up as a single upload, which saves the preview.
+            if self.saved_preview and buffer.tell() >= self.next_part_size:
                 self.upload_chunk(s3_file_key=file_info.file_name, buffer=buffer, text_wrapper=text_wrapper)
 
         text_wrapper.flush()
@@ -589,9 +591,9 @@ class S3ResultStore(ResultStore):
         logger.warning(
             f"Result is over the {self.upload_limit_in_mb} MB limit after {self.counter} rows, aborting the upload"
         )
+        self.aborted_upload = True
         if self.multipart_upload:
             self.abort_multipart_upload(s3_file_key=s3_file_key)
-        self.aborted_upload = True
         raise errors.AbortMultipartUpload(max_file_size=f"{self.upload_limit_in_mb} MB")
 
     def abort_multipart_upload(self, s3_file_key: str) -> None:

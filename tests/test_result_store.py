@@ -1,11 +1,12 @@
 # mypy: disable-error-code="arg-type,assignment"
 # (the tests swap the boto3 S3 client for a small in-memory fake and pass no model info)
-"""S3ResultStore uploads the full CSV, enforces its size limit in bytes, and resets its state between queries.
+"""S3ResultStore uploads the full CSV and its preview, enforces its size limit in bytes, and resets between queries.
 
 These tests need no database, Redis or network: queries run against in-memory SQLite and the S3 client is replaced by
 an in-memory fake. Run them with --noconftest.
 """
 
+import asyncio
 import csv
 import io
 import uuid
@@ -13,6 +14,7 @@ import uuid
 import pytest
 import sqlalchemy as sa
 
+from basejump.core.database.client.upload import S3TableUploader
 from basejump.core.database.result.store import S3ResultStore
 from basejump.core.models import errors
 from basejump.core.models import schemas as sch
@@ -21,11 +23,11 @@ from basejump.core.models import schemas as sch
 class FakeS3:
     """Keeps uploaded objects and multipart parts in memory"""
 
-    def __init__(self, fail_part_numbers: tuple[int, ...] = ()):
+    def __init__(self, fail_attempts: tuple[int, ...] = ()):
         self.objects: dict[str, bytes] = {}
         self.parts: dict[str, dict[int, bytes]] = {}
         self.aborted: list[str] = []
-        self.fail_part_numbers = set(fail_part_numbers)
+        self.fail_attempts = set(fail_attempts)  # counted across every upload_part call
         self.part_attempts = 0
         self.attempt_sizes: list[int] = []
 
@@ -40,7 +42,7 @@ class FakeS3:
     def upload_part(self, Bucket, Key, PartNumber, UploadId, Body):
         self.part_attempts += 1
         self.attempt_sizes.append(len(Body))
-        if self.part_attempts in self.fail_part_numbers:
+        if self.part_attempts in self.fail_attempts:
             raise RuntimeError("simulated upload failure")
         self.parts[UploadId][PartNumber] = Body
         return {"ETag": f"etag-{PartNumber}"}
@@ -66,6 +68,12 @@ def engine():
             sa.text("INSERT INTO items VALUES (:id, :name)"),
             [{"id": i, "name": f"item number {i}"} for i in range(5000)],
         )
+        # Rows of about 1 KB, so a part fills up long before the preview is saved at row 100
+        conn.execute(sa.text("CREATE TABLE wide_items (id INTEGER, name TEXT)"))
+        conn.execute(
+            sa.text("INSERT INTO wide_items VALUES (:id, :name)"),
+            [{"id": i, "name": "x" * 1000} for i in range(300)],
+        )
     return engine
 
 
@@ -79,10 +87,12 @@ def make_store(fake_s3: FakeS3, upload_size: int, upload_limit_in_mb: float) -> 
     return store
 
 
-def run_query(store: S3ResultStore, engine, limit: int) -> tuple[sch.QueryResult, sch.ResultFileInfo]:
+def run_query(
+    store: S3ResultStore, engine, limit: int, table: str = "items"
+) -> tuple[sch.QueryResult, sch.ResultFileInfo]:
     file_info = store.get_file_info(result_uuid=uuid.uuid4())
     with engine.connect() as conn:
-        with conn.execute(sa.text(f"SELECT id, name FROM items ORDER BY id LIMIT {limit}")) as result:
+        with conn.execute(sa.text(f"SELECT id, name FROM {table} ORDER BY id LIMIT {limit}")) as result:
             query_result = store.store(
                 file_info=file_info,
                 result=result,
@@ -127,7 +137,7 @@ def test_large_result_is_uploaded_in_parts_without_losing_rows(engine):
 
 
 def test_failed_part_is_resent_with_the_next_part(engine):
-    fake_s3 = FakeS3(fail_part_numbers=(2, 3))
+    fake_s3 = FakeS3(fail_attempts=(2, 3))
     store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=50)
     _, file_info = run_query(store, engine, limit=5000)
 
@@ -170,3 +180,61 @@ def test_store_can_be_reused_after_a_multipart_upload(engine):
     assert len(rows) == 51
     assert query_result.num_rows == 50
     assert store.etags == []
+
+
+def test_wide_rows_keep_the_header_and_first_rows_in_the_preview(engine):
+    fake_s3 = FakeS3()
+    store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=50)
+    query_result, file_info = run_query(store, engine, limit=300, table="wide_items")
+
+    preview = read_rows(fake_s3.objects[file_info.preview_file_name])
+    assert preview[0] == ["id", "name"]
+    assert [int(row[0]) for row in preview[1:]] == list(range(100))
+    rows = read_rows(fake_s3.objects[file_info.file_name])
+    assert [int(row[0]) for row in rows[1:]] == list(range(300))
+    assert len(next(iter(fake_s3.parts.values()))) > 1
+    assert query_result.preview_row_ct == 100
+
+
+def test_wide_rows_under_100_rows_still_get_a_preview(engine):
+    fake_s3 = FakeS3()
+    # 80 rows is about 80 KB, well past the part size, but the preview is only saved at row 100
+    store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=50)
+    query_result, file_info = run_query(store, engine, limit=80, table="wide_items")
+
+    preview = read_rows(fake_s3.objects[file_info.preview_file_name])
+    assert preview[0] == ["id", "name"]
+    assert len(preview) == 81
+    assert len(read_rows(fake_s3.objects[file_info.file_name])) == 81
+    assert query_result.preview_row_ct == 80
+
+
+class FakeUploadFile:
+    """The part of fastapi's UploadFile that the table uploader uses"""
+
+    def __init__(self, data: bytes):
+        self.stream = io.BytesIO(data)
+
+    async def read(self, size: int) -> bytes:
+        return self.stream.read(size)
+
+
+def test_table_upload_keeps_every_row():
+    fake_s3 = FakeS3()
+    store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=50)
+    uploader = S3TableUploader(result_store=store)
+    uploader.chunk_size = 4096
+    # Fixed-width rows that divide the read size, so no row is split between two reads
+    lines = ["id,name"] + [f"{i:07d},{'x' * 7}" for i in range(4000)]
+    lines = [line.ljust(15, "x") + "\n" for line in lines]
+    data = "".join(lines).encode()
+
+    headers, table_location = asyncio.run(uploader.upload_file(file=FakeUploadFile(data)))
+
+    key = store.get_file_name(uuid=uploader.upload_uuid)
+    rows = read_rows(fake_s3.objects[key])
+    assert len(rows) == 4001
+    assert [int(row[0]) for row in rows[1:]] == list(range(4000))
+    assert list(headers.columns) == rows[0]
+    assert table_location == f"s3://bucket/results/{uploader.upload_uuid}/"
+    assert len(next(iter(fake_s3.parts.values()))) > 1

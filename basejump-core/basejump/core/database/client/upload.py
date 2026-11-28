@@ -44,6 +44,7 @@ class TableUploader(ABC):
 
 class S3TableUploader(TableUploader):
     result_store: S3ResultStore
+    chunk_size = 1024 * 100  # Bytes read from the uploaded file at a time
 
     def __init__(self, result_store: S3ResultStore, upload_uuid: Optional[uuid.UUID] = None):
         super().__init__(result_store=result_store, upload_uuid=upload_uuid)
@@ -96,7 +97,7 @@ class S3TableUploader(TableUploader):
         writer = csv.writer(text_wrapper)
 
         # Stream and write headers
-        chunk = await file.read(self.result_store.chunk_size)  # Small chunk to get headers
+        chunk = await file.read(self.chunk_size)  # Small chunk to get headers
         text = chunk.decode("utf-8")
 
         # Initialize multipart upload
@@ -116,7 +117,7 @@ class S3TableUploader(TableUploader):
                     headers.append(row)
                 writer.writerow(row)
 
-            chunk = await file.read(self.result_store.chunk_size)
+            chunk = await file.read(self.chunk_size)
             text = chunk.decode("utf-8") if chunk else ""
 
         # Upload final chunk
