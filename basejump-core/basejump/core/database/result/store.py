@@ -319,7 +319,7 @@ class S3ResultStore(ResultStore):
     bytes_in_a_mb = 1024 * 1024
     upload_size = 5 * bytes_in_a_mb  # S3 requires a minimum of a 5MB upload size per part
     # Results whose CSV is larger than this are aborted and the AI is asked to filter the query
-    upload_limit_in_mb = 50
+    upload_limit_in_mb = 10
 
     def __init__(
         self,
@@ -598,9 +598,16 @@ class S3ResultStore(ResultStore):
 
     def abort_multipart_upload(self, s3_file_key: str) -> None:
         self.aborted_upload = True
-        self.s3_client.abort_multipart_upload(Bucket=self.bucket_name, Key=s3_file_key, UploadId=self.upload_id)
-        # Confirm all parts are deleted
         try:
+            self.cancel_multipart_upload(s3_file_key=s3_file_key)
+        finally:
+            raise errors.AbortMultipartUpload(max_file_size=f"{self.upload_limit_in_mb} MB")
+
+    def cancel_multipart_upload(self, s3_file_key: str) -> None:
+        """Delete the parts uploaded so far. S3 errors are logged, not raised, so the caller can report its own."""
+        try:
+            self.s3_client.abort_multipart_upload(Bucket=self.bucket_name, Key=s3_file_key, UploadId=self.upload_id)
+            # Confirm all parts are deleted
             try:
                 parts = self.s3_client.list_parts(Bucket=self.bucket_name, Key=s3_file_key, UploadId=self.upload_id)
             except ClientError as e:
@@ -617,8 +624,6 @@ class S3ResultStore(ResultStore):
                     raise e
         except Exception as e:
             logger.warning(f"Error when aborting multipart upload: {str(e)}")
-        finally:
-            raise errors.AbortMultipartUpload(max_file_size=f"{self.upload_limit_in_mb} MB")
 
     def _save_preview(self, buffer, s3_client, s3_bucket_name, file_name):
         buffer.seek(0)

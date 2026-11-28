@@ -109,7 +109,7 @@ def read_rows(data: bytes) -> list[list[str]]:
 
 def test_small_result_is_one_upload(engine):
     fake_s3 = FakeS3()
-    store = make_store(fake_s3, upload_size=5 * 1024 * 1024, upload_limit_in_mb=50)
+    store = make_store(fake_s3, upload_size=5 * 1024 * 1024, upload_limit_in_mb=10)
     query_result, file_info = run_query(store, engine, limit=50)
 
     rows = read_rows(fake_s3.objects[file_info.file_name])
@@ -123,7 +123,7 @@ def test_small_result_is_one_upload(engine):
 
 def test_large_result_is_uploaded_in_parts_without_losing_rows(engine):
     fake_s3 = FakeS3()
-    store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=50)
+    store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=10)
     query_result, file_info = run_query(store, engine, limit=5000)
 
     rows = read_rows(fake_s3.objects[file_info.file_name])
@@ -138,7 +138,7 @@ def test_large_result_is_uploaded_in_parts_without_losing_rows(engine):
 
 def test_failed_part_is_resent_with_the_next_part(engine):
     fake_s3 = FakeS3(fail_attempts=(2, 3))
-    store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=50)
+    store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=10)
     _, file_info = run_query(store, engine, limit=5000)
 
     rows = read_rows(fake_s3.objects[file_info.file_name])
@@ -172,7 +172,7 @@ def test_result_over_the_limit_before_any_part_is_aborted(engine):
 
 def test_store_can_be_reused_after_a_multipart_upload(engine):
     fake_s3 = FakeS3()
-    store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=50)
+    store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=10)
     run_query(store, engine, limit=5000)
     query_result, file_info = run_query(store, engine, limit=50)
 
@@ -184,7 +184,7 @@ def test_store_can_be_reused_after_a_multipart_upload(engine):
 
 def test_wide_rows_keep_the_header_and_first_rows_in_the_preview(engine):
     fake_s3 = FakeS3()
-    store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=50)
+    store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=10)
     query_result, file_info = run_query(store, engine, limit=300, table="wide_items")
 
     preview = read_rows(fake_s3.objects[file_info.preview_file_name])
@@ -199,7 +199,7 @@ def test_wide_rows_keep_the_header_and_first_rows_in_the_preview(engine):
 def test_wide_rows_under_100_rows_still_get_a_preview(engine):
     fake_s3 = FakeS3()
     # 80 rows is about 80 KB, well past the part size, but the preview is only saved at row 100
-    store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=50)
+    store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=10)
     query_result, file_info = run_query(store, engine, limit=80, table="wide_items")
 
     preview = read_rows(fake_s3.objects[file_info.preview_file_name])
@@ -221,7 +221,7 @@ class FakeUploadFile:
 
 def test_table_upload_keeps_every_row():
     fake_s3 = FakeS3()
-    store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=50)
+    store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=10)
     uploader = S3TableUploader(result_store=store)
     uploader.chunk_size = 4096
     # Fixed-width rows that divide the read size, so no row is split between two reads
@@ -238,3 +238,23 @@ def test_table_upload_keeps_every_row():
     assert list(headers.columns) == rows[0]
     assert table_location == f"s3://bucket/results/{uploader.upload_uuid}/"
     assert len(next(iter(fake_s3.parts.values()))) > 1
+
+
+def test_table_upload_over_the_limit_is_aborted():
+    fake_s3 = FakeS3()
+    store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=10)
+    uploader = S3TableUploader(result_store=store)
+    uploader.chunk_size = 4096
+    uploader.upload_limit_in_mb = 0.02  # About 20 KB
+    data = "".join(f"{i:07d},xxxxxx\n" for i in range(4000)).encode()  # 60 KB
+
+    with pytest.raises(errors.UploadFileTooLarge, match="0.02 MB"):
+        asyncio.run(uploader.upload_file(file=FakeUploadFile(data)))
+
+    assert len(fake_s3.aborted) == 1
+    assert fake_s3.objects == {}
+
+
+def test_default_limits():
+    assert S3ResultStore.upload_limit_in_mb == 10
+    assert S3TableUploader.upload_limit_in_mb == 100

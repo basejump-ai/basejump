@@ -223,3 +223,8 @@ class AbortMultipartUpload(Exception):
             f"Upload file size exceeded the max file size of {max_file_size}. \
 The results are too large and the query needs to be filtered."
         )
+
+
+class UploadFileTooLarge(Exception):
+    def __init__(self, max_file_size: str):
+        super().__init__(f"The uploaded file is larger than the max file size of {max_file_size}.")
