@@ -240,6 +240,37 @@ def test_table_upload_keeps_every_row():
     assert len(next(iter(fake_s3.parts.values()))) > 1
 
 
+def table_upload_data(rows: int) -> bytes:
+    """Fixed-width rows that divide the read size, so no row is split between two reads"""
+    lines = ["id,name"] + [f"{i:07d},{'x' * 7}" for i in range(rows)]
+    return "".join(line.ljust(15, "x") + "\n" for line in lines).encode()
+
+
+def test_table_upload_resends_a_failed_part():
+    fake_s3 = FakeS3(fail_attempts=(2, 3))
+    store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=10)
+    uploader = S3TableUploader(result_store=store)
+    uploader.chunk_size = 4096
+
+    asyncio.run(uploader.upload_file(file=FakeUploadFile(table_upload_data(rows=4000))))
+
+    rows = read_rows(fake_s3.objects[store.get_file_name(uuid=uploader.upload_uuid)])
+    assert [int(row[0]) for row in rows[1:]] == list(range(4000))
+
+
+def test_table_upload_after_a_query_on_the_same_store(engine):
+    fake_s3 = FakeS3()
+    store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=10)
+    run_query(store, engine, limit=5000)
+    uploader = S3TableUploader(result_store=store)
+    uploader.chunk_size = 4096
+
+    asyncio.run(uploader.upload_file(file=FakeUploadFile(table_upload_data(rows=4000))))
+
+    rows = read_rows(fake_s3.objects[store.get_file_name(uuid=uploader.upload_uuid)])
+    assert [int(row[0]) for row in rows[1:]] == list(range(4000))
+
+
 def test_table_upload_over_the_limit_is_aborted():
     fake_s3 = FakeS3()
     store = make_store(fake_s3, upload_size=10 * 1024, upload_limit_in_mb=10)

@@ -89,6 +89,9 @@ class S3TableUploader(TableUploader):
         # Upload file
         t1 = time.time()
 
+        # The store may have been used before, for a query or another upload
+        self.result_store.reset_upload_state()
+
         # Update the prefix since all files for Athena need to be in a single directory
         self.result_store.prefix = self.get_s3_upload_prefix()
 
@@ -109,10 +112,10 @@ class S3TableUploader(TableUploader):
 
         # Process rest of file
         while chunk:
-            if buffer.tell() >= self.result_store.upload_size:
+            # upload_chunk empties the buffer once a part is sent. A part that fails stays in the buffer and is
+            # resent with the next one.
+            if buffer.tell() >= self.result_store.next_part_size:
                 self.result_store.upload_chunk(s3_file_key=file_name, buffer=buffer, text_wrapper=text_wrapper)
-                buffer.seek(0)
-                buffer.truncate()
 
             for row in csv.reader(text.splitlines()):
                 if len(headers) <= 5:
