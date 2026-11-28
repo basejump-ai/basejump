@@ -131,15 +131,17 @@ def fuzzify_filter_value(value):
     return final_value
 
 
-def get_query_column_values(query_result: sch.QueryResultDF) -> list:
-    """Get the values of the first column of a query result.
+def get_query_column_values(query_result: sch.QueryResultDF, column_index: int = 0) -> list:
+    """Get the values of one column of a query result, the first column unless another position is given.
 
-    A result with no rows or no columns gives an empty list. Any other problem with the result is raised.
+    The column is picked by position, not by name, so it works when names repeat or the database changed
+    their case. A result with no rows or no columns gives an empty list. Any other problem with the result,
+    such as a position past the last column, is raised.
     """
     output_df = query_result.output_df
     if len(output_df.columns) == 0:
         return []
-    return output_df.iloc[:, 0].to_list()
+    return output_df.iloc[:, column_index].to_list()
 
 
 async def process_db_tables(

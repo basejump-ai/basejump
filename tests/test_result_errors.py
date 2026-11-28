@@ -384,3 +384,104 @@ def test_column_values_no_columns_is_empty():
 def test_column_values_real_error_propagates():
     with pytest.raises(AttributeError):
         db_utils.get_query_column_values(query_result=query_result(None))
+
+
+# S3 clients use the storage config's identity and region
+
+CONFIG_KEYS = {
+    "aws_access_key_id": "config-key-id",
+    "aws_secret_access_key": "config-secret",
+    "region_name": "eu-west-2",
+}
+
+
+def s3_manager_with_keys(access_key="config-key-id", secret_access_key="config-secret") -> manager.S3ResultManager:
+    return manager.S3ResultManager(
+        result_file_path=S3_PATH,
+        aws_s3_config=sch.AWSS3Config(
+            prefix="prefix",
+            bucket_name="my-bucket",
+            region="eu-west-2",
+            access_key=access_key,
+            secret_access_key=secret_access_key,
+        ),
+    )
+
+
+def test_s3_stream_uses_config_credentials():
+    s3_client = mock.Mock()
+    s3_client.get_object.return_value = {"Body": mock.Mock(**{"read.return_value": b""})}
+    with patch_boto3_client(s3_client) as client_factory:
+        list(s3_manager_with_keys().stream_result())
+    client_factory.assert_called_once_with("s3", **CONFIG_KEYS)
+
+
+def test_s3_delete_uses_config_credentials():
+    with patch_boto3_client(mock.Mock()) as client_factory:
+        s3_manager_with_keys().delete_result()
+    client_factory.assert_called_once_with("s3", **CONFIG_KEYS)
+
+
+def test_s3_adelete_uses_config_credentials():
+    s3_client = mock.Mock()
+    s3_client.delete_object = mock.AsyncMock(return_value={})
+    with patch_aioboto3_session(s3_client) as session_factory:
+        asyncio.run(s3_manager_with_keys().adelete_result())
+    session_factory.assert_called_once_with(**CONFIG_KEYS)
+    session_factory.return_value.client.assert_called_once_with("s3")
+
+
+def test_s3_aget_result_uses_config_credentials(monkeypatch):
+    # Process-wide AWS settings must not take the place of the storage config
+    monkeypatch.setenv("AWS_USER_ACCESS_KEY_ID", "env-key-id")
+    monkeypatch.setenv("AWS_USER_SECRET_ACCESS_KEY", "env-secret")
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    s3_client = mock.Mock()
+    s3_client.head_object = mock.AsyncMock(return_value={"ContentLength": 8})
+
+    async def download_fileobj(bucket, key, buffer):
+        buffer.write(b"a,b\n1,2\n")
+
+    s3_client.download_fileobj = download_fileobj
+    with patch_aioboto3_session(s3_client) as session_factory:
+        df = asyncio.run(s3_manager_with_keys().aget_result())
+    session_factory.assert_called_once_with(**CONFIG_KEYS)
+    s3_client.head_object.assert_awaited_once_with(Bucket="my-bucket", Key="prefix/result.csv")
+    assert df.to_dict("list") == {"a": [1], "b": [2]}
+
+
+@pytest.mark.parametrize("access_key, secret_access_key", [(None, None), ("", "")])
+def test_s3_clients_without_keys_use_default_credential_chain(access_key, secret_access_key):
+    expected = {"aws_access_key_id": None, "aws_secret_access_key": None, "region_name": "eu-west-2"}
+    result_manager = s3_manager_with_keys(access_key=access_key, secret_access_key=secret_access_key)
+    with patch_boto3_client(mock.Mock()) as client_factory:
+        result_manager.delete_result()
+    client_factory.assert_called_once_with("s3", **expected)
+    s3_client = mock.Mock()
+    s3_client.delete_object = mock.AsyncMock(return_value={})
+    with patch_aioboto3_session(s3_client) as session_factory:
+        asyncio.run(result_manager.adelete_result())
+    session_factory.assert_called_once_with(**expected)
+
+
+def test_s3_stream_closes_body_when_consumer_stops_early():
+    s3_client = mock.Mock()
+    body = mock.Mock()
+    body.read.side_effect = [b"a,b\n", b"1,2\n", b""]
+    s3_client.get_object.return_value = {"Body": body}
+    with patch_boto3_client(s3_client):
+        stream_gen = s3_manager().stream_result()
+        assert next(stream_gen) == b"a,b\n"
+        stream_gen.close()
+    body.close.assert_called_once_with()
+
+
+def test_s3_stream_closes_body_when_read_fails():
+    s3_client = mock.Mock()
+    body = mock.Mock()
+    body.read.side_effect = ConnectionResetError("reset")
+    s3_client.get_object.return_value = {"Body": body}
+    with patch_boto3_client(s3_client):
+        with pytest.raises(errors.ResultStreamError):
+            next(s3_manager().stream_result())
+    body.close.assert_called_once_with()

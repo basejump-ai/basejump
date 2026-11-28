@@ -242,7 +242,8 @@ async def reindex_db(
         )
         if not db_tables:
             logger.info("No tables found. Creating tables and reindexing.")
-            await index_db(
+            # index_db raises errors.NoTablesFound when the database itself has no tables
+            indexed_tables = await index_db(
                 index_db_tables=index_db_tables,
                 conn_params=conn_params,
                 client_user=client_user,
@@ -253,6 +254,7 @@ async def reindex_db(
                 redis_client_async=redis_client_async,
                 sql_engine=sql_engine,
             )
+            tables = indexed_tables.tables
         else:
             logger.info("Started reindexing the DB")
             for table in tables:
