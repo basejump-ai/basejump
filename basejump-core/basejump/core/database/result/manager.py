@@ -7,9 +7,9 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from typing import Optional, TypedDict
 
-import aioboto3
 import boto3
 import pandas as pd
+from aiobotocore.session import get_session
 from botocore.exceptions import ClientError
 
 from basejump.core.common.config.logconfig import set_logging
@@ -37,7 +37,7 @@ class S3ClientKwargs(TypedDict):
 
 
 def get_s3_client_kwargs(aws_s3_config: sch.AWSS3Config) -> S3ClientKwargs:
-    """Keyword arguments for a boto3 S3 client or an aioboto3 session that act with a storage config's identity.
+    """Keyword arguments for a boto3 or aiobotocore S3 client that act with a storage config's identity.
 
     Empty or missing keys fall back to the default boto3 credential chain (e.g. an ECS task role).
     """
@@ -156,8 +156,8 @@ class S3ResultManager(ResultManager):
     def _s3_client(self):
         return boto3.client("s3", **get_s3_client_kwargs(self.aws_s3_config))
 
-    def _s3_session(self) -> aioboto3.Session:
-        return aioboto3.Session(**get_s3_client_kwargs(self.aws_s3_config))
+    def _async_s3_client(self):
+        return get_session().create_client("s3", **get_s3_client_kwargs(self.aws_s3_config))
 
     def get_result(self, max_file_size: int = constants.MAX_FILE_SIZE) -> pd.DataFrame:
         raise NotImplementedError("Synchronous get result not implemented for AWS S3.")
@@ -165,13 +165,16 @@ class S3ResultManager(ResultManager):
     async def aget_result(self, max_file_size: int = constants.MAX_FILE_SIZE) -> pd.DataFrame:
         """Retrieve the result from S3"""
         buffer = io.BytesIO()
-        async with self._s3_session().client("s3") as s3_client:
+        async with self._async_s3_client() as s3_client:
             key, bucket = self.get_s3_info_from_filepath()
             response = await s3_client.head_object(Bucket=bucket, Key=key)
             file_size = response["ContentLength"]
             if file_size > max_file_size * 1024 * 1024:
                 raise errors.FileSizeError
-            await s3_client.download_fileobj(bucket, key, buffer)
+            response = await s3_client.get_object(Bucket=bucket, Key=key)
+            async with response["Body"] as body:
+                async for chunk in body.iter_chunks(STREAM_CHUNK_SIZE):
+                    buffer.write(chunk)
             buffer.seek(0)
             return pd.read_csv(buffer)
 
@@ -194,7 +197,7 @@ class S3ResultManager(ResultManager):
     async def adelete_result(self):
         try:
             s3_key, bucket_name = self.get_s3_info_from_filepath()
-            async with self._s3_session().client("s3") as s3_client:
+            async with self._async_s3_client() as s3_client:
                 response = await s3_client.delete_object(Bucket=bucket_name, Key=s3_key)
         except ClientError as e:
             if _is_s3_missing_object(e):
