@@ -16,11 +16,7 @@ async def test_get_tables(db_session):
     await crud_table.get_conn_tables(db=db_session.db, conn_id=db_session.conn_id)
 
     # Get all tables for a database
-    tables = await crud_table.get_tables_using_db_id(
-        db=db_session.db, db_id=db_session.db_id, get_columns=True
-    )
+    tables = await crud_table.get_tables_using_db_id(db=db_session.db, db_id=db_session.db_id, get_columns=True)
 
     # Get table information for a given set of tables
-    await crud_table.get_tables_from_uuid(
-        db=db_session.db, tbl_uuids=[table.tbl_uuid for table in tables]
-    )
+    await crud_table.get_tables_from_uuid(db=db_session.db, tbl_uuids=[table.tbl_uuid for table in tables])

@@ -1,0 +1,23 @@
+[run]
+branch = true
+concurrency = thread,greenlet
+source_pkgs =
+    basejump.core
+    basejump.demo
+omit =
+    */__init__.py
+    ; Inspectors for databases the test suite has no local instance of
+    */basejump/core/database/inspector/athena.py
+    */basejump/core/database/inspector/mysql.py
+    */basejump/core/database/inspector/redshift.py
+    */basejump/core/database/inspector/snowflake.py
+    */basejump/core/database/inspector/sql_server.py
+
+[report]
+skip_empty = true
+exclude_also =
+    ; Don't complain about abstract methods, they aren't run:
+    @(abc\.)?abstractmethod
+
+[html]
+directory = htmlcov

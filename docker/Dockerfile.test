@@ -1,0 +1,46 @@
+# The image the test suite runs in: Python, the dependencies of basejump-core and the test tools.
+# It holds no source code. The checkout is mounted at /work when the tests run (docker-compose.test.yaml), so the
+# image only needs rebuilding when a dependency changes.
+# The full image rather than slim, because it comes with git, which the fork step needs
+FROM python:3.11-bookworm
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+# CPU-only PyTorch first. sentence-transformers would otherwise pull in the much larger build with CUDA.
+RUN pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+# The dependencies are read from pyproject.toml rather than installing the package, so the layers below stay cached
+# until that file changes.
+COPY basejump-core/pyproject.toml /deps/pyproject.toml
+RUN python -c "import tomllib; print('\n'.join(tomllib.load(open('/deps/pyproject.toml', 'rb'))['project']['dependencies']))" \
+        > /deps/requirements.txt
+
+# basejump-core pins packages from the basejump-llama-index fork, and a pin can be ahead of what is published on
+# PyPI. So wheels for those packages are built from the fork's source at this commit, and pip may take a pinned
+# version from either place. Move the commit forward when a pin needs a fork version that neither has.
+ARG FORK_REF=825645c08982268e19b0b525eabaad309554d1c5
+RUN git init --quiet /src/fork \
+    && git -C /src/fork fetch --quiet --depth 1 https://github.com/basejump-ai/basejump-llama-index.git "$FORK_REF" \
+    && git -C /src/fork checkout --quiet FETCH_HEAD \
+    && for name in basejump-llama-index-core $(grep -o 'basejump-llama-index-[a-z0-9-]*' /deps/requirements.txt); do \
+         dir=$(find /src/fork -maxdepth 4 -type d -name "${name#basejump-}" | head -n 1); \
+         test -n "$dir" || { echo "No folder for $name in the fork" >&2; exit 1; }; \
+         pip wheel --quiet --no-deps --wheel-dir /wheels "$dir" || exit 1; \
+       done \
+    && rm -rf /src/fork
+
+RUN pip install --find-links /wheels -r /deps/requirements.txt
+
+# tiktoken and NLTK each download data the first time it is needed: a model's token table, and the word lists
+# llama-index uses. The tests run without internet access, so that data is stored in the image.
+ENV TIKTOKEN_CACHE_DIR=/opt/tiktoken
+RUN python -c "import tiktoken; [tiktoken.get_encoding(name) for name in ('o200k_base', 'cl100k_base')]" \
+    && python -m nltk.downloader -d /usr/local/share/nltk_data stopwords punkt_tab
+
+# Test tools, at exact versions so a new release can't change a run
+RUN pip install pytest==9.0.2 pytest-asyncio==1.3.0 pytest-cov==7.1.0 coverage==7.17.5 pytest-timeout==2.4.0
+
+WORKDIR /work

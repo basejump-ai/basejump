@@ -1,0 +1,38 @@
+name: lint
+
+on:
+  pull_request:
+    branches:
+      - "main"
+  push:
+    branches:
+      - "main"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pre-commit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install pre-commit
+        run: pip install pre-commit==4.5.1
+
+      # Each hook is installed into its own environment, which only changes when the config does.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-py3.11-${{ hashFiles('.pre-commit-config.yaml') }}
+
+      # The same hooks at the same versions as a local commit, but on every file rather than only the ones in the
+      # commit. A hook that rewrites a file counts as a failure, and the diff it wanted is printed.
+      - name: Run pre-commit on every file
+        run: pre-commit run --all-files --show-diff-on-failure --color always

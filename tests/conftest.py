@@ -6,6 +6,11 @@ and contains shared fixtures and hooks for the test suite.
 import pytest
 from contextlib import asynccontextmanager
 
+# Must be imported before basejump.demo, which reads the AI settings from the environment at import time
+from test_support.local_env import USING_REAL_AI
+
+# isort: split
+
 from basejump.demo import (
     settings,
     service,
@@ -16,7 +21,25 @@ from basejump.core.database.session import LocalSession
 from basejump.core.models import enums
 from basejump.core.models import schemas as sch
 
+from test_support.fake_ai import patch_ai_catalog
+
 logger = set_logging(handler_option="stream", name=__name__)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def fake_ai():
+    """Swaps every LLM and embedding model for the offline fakes in test_support/fake_ai.py.
+
+    Set BASEJUMP_TEST_REAL_AI=1 to call the real models instead.
+    """
+    if USING_REAL_AI:
+        yield
+        return
+    patcher = pytest.MonkeyPatch()
+    patch_ai_catalog(patcher)
+    yield
+    patcher.undo()
+
 
 # TODO: Make more DRY with the basejump.demo package
 
