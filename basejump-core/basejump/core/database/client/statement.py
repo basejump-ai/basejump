@@ -191,7 +191,7 @@ class RunningStatement:
         except Exception as e:
             # The cancel from the awaiting side still applies; roll back so a failed SET leaves no aborted
             # transaction behind for the query
-            logger.warning("Unable to set a statement timeout for the %s dialect: %s", conn.dialect.name, str(e))
+            logger.warning(f"Unable to set a statement timeout for the {conn.dialect.name} dialect: {e}")
             conn.rollback()
 
     def _before_cursor_execute(self, conn, cursor, statement, parameters, context, executemany) -> None:

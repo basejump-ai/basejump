@@ -382,3 +382,20 @@ def test_postgres_sync_query_is_stopped_by_statement_timeout(postgres_engine):
     with pytest.raises(sch.SQLTimeoutError):
         runner.run_client_query(timeout=1)
     assert time.monotonic() - start < 5
+
+
+def test_query_still_runs_when_the_time_limit_cannot_be_set(monkeypatch):
+    """A dialect whose time limit setting fails still runs the query; the failure is only logged."""
+    import sqlalchemy as sa
+
+    from basejump.core.database.client import statement as statement_module
+
+    def failing_set_timeout(conn, seconds):
+        raise RuntimeError("SET is not allowed")
+
+    monkeypatch.setitem(statement_module.SET_TIMEOUT, "sqlite", failing_set_timeout)
+    engine = sa.create_engine("sqlite://")
+    running = statement_module.RunningStatement(timeout=30)
+    with engine.connect() as conn, running.track(conn):
+        assert conn.execute(sa.text("SELECT 1")).scalar() == 1
+    engine.dispose()
