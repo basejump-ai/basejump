@@ -1,0 +1,4 @@
+id,customer_id,status,amount
+1,1,placed,10
+2,1,shipped,20
+3,2,returned,5

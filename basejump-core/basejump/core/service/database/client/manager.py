@@ -8,7 +8,7 @@ from basejump.core.common.config.logconfig import set_logging
 from basejump.core.database import utils as db_utils
 from basejump.core.database.client.index import DBTableIndexer
 from basejump.core.database.connector import Connector
-from basejump.core.database.crud import crud_connection, crud_table
+from basejump.core.database.crud import crud_connection, crud_dbt, crud_table
 from basejump.core.database.crud import utils as crud_utils
 from basejump.core.database.manager import TableManager
 from basejump.core.models import errors, models
@@ -258,9 +258,13 @@ class DBManager:
         # TODO: Update connections so there is a master connection and all other connections
         # have a subset of the master connection's access
         connections = connections[:1]
+        # New tables and columns of a dbt-sourced database are described with its dbt metadata
+        dbt_project = await crud_dbt.get_dbt_project(db=self.db, db_id=self.db_id)
         for connection in connections:
             # Get current table names
-            mng_tbls = TableManager(conn_params=connection.conn_params, schemas=connection.conn_params.schemas)
+            mng_tbls = TableManager(
+                conn_params=connection.conn_params, schemas=connection.conn_params.schemas, dbt_project=dbt_project
+            )
             current_tables = await mng_tbls.get_db_tables()
             # Check for new columns
             for current_table in current_tables:

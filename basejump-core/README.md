@@ -36,6 +36,35 @@ async with service.run_session() as (core_session, db):
 ### Index your own database
 Modify the `client_conn_params` in basejump-demo/settings to your own test database to explore how Basejump AI responds to your data.
 
+### Index a database from dbt artifacts
+If a dbt project builds the tables, Basejump can describe them with dbt's metadata instead of only what the warehouse
+reports. dbt describes and the warehouse executes: Basejump still connects to the warehouse, which decides which
+tables and columns exist and which the connection may read, and runs every query. dbt adds table and column
+descriptions, foreign keys (from `relationships` tests and contract constraints), primary keys, notes from
+`not_null`, `unique` and similar tests, and the accepted values of columns, which the agent then checks WHERE
+clause values against without querying the column. A column's type is the warehouse's; dbt's type is used only when
+the warehouse reports none. Only dbt's JSON artifacts are read, so dbt itself isn't needed.
+
+```python
+from basejump.core.database.crud import crud_dbt
+from basejump.core.database.dbt import read_dbt_project
+
+# target/manifest.json, and optionally target/catalog.json from `dbt docs generate` for column types
+project = read_dbt_project("target/manifest.json", catalog="target/catalog.json")
+# Makes dbt the metadata source of the database (db_id) and stores what the next index needs
+await crud_dbt.save_dbt_project(db=db, client_id=client_id, db_id=db_id, project=project)
+```
+
+Indexing the database (`index_db`) then uses the stored dbt metadata, as does a reindex, so the artifacts are only
+needed again when the dbt project changes. For a database that is already indexed, `crud_dbt.replace_dbt_project`
+stores new artifacts and updates the stored tables without overwriting edits made in Basejump since; reindex
+afterwards. To inspect tables without storing anything, pass `dbt_project=project` to `TableManager`.
+
+For a database whose metadata source is dbt, the agent also gets a tool that reads a table's dbt code (the compiled
+and the Jinja SQL, file path, materialization and upstream tables). It only answers for tables the connection can
+query, but the code is shown as dbt has it, so it can name upstream tables and columns the connection can't query.
+Manifests with schema v12 (dbt 1.8 and later) are supported.
+
 ### Try Basejump Cloud
 If you want to see the basejump open source project in action, you can check out https://basejump.ai/ to see how we implemented it.
 Docs on using the web interface can be found here: https://docs.basejump.ai/

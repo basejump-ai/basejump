@@ -1,0 +1,8 @@
+snapshots:
+  - name: customers_snapshot
+    relation: ref('customers')
+    config:
+      schema: snapshots
+      unique_key: customer_id
+      strategy: check
+      check_cols: all

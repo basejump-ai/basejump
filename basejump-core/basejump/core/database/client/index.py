@@ -12,7 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from basejump.core.common.config.logconfig import set_logging
 from basejump.core.database import utils as db_utils
-from basejump.core.database.crud import crud_connection, crud_table
+from basejump.core.database.crud import crud_connection, crud_dbt, crud_table
+from basejump.core.database.dbt.project import DbtProject
 from basejump.core.database.manager import TableManager
 from basejump.core.database.session import LocalSession
 from basejump.core.database.vector.utils import get_index_name
@@ -185,22 +186,32 @@ async def index_db(
     tables: Optional[list[sch.SQLTable]] = None,
     check_if_exists: bool = False,
     verbose: bool = False,
+    dbt_project: Optional[DbtProject] = None,
 ) -> sch.IndexedTables:
+    """Inspect the database's tables, store them and index them.
+
+    When the database's metadata source is dbt, the tables are described with the dbt metadata stored for it (or
+    with dbt_project, when given).
+    """
     try:
         # Upload tables
         logger.info("Starting database index")
-        mng_tbls = TableManager(conn_params=conn_params, schemas=schemas, verbose=verbose)
-        if not tables:
-            tables = await mng_tbls.get_db_tables()
-        # logger.debug("All tables found: %s", tables)
-        permitted_tables = await asyncio.to_thread(mng_tbls.ingest_table_names, permitted_only=True)
-        if verbose:
-            logger.debug("Permitted tables found: %s", permitted_tables)
-        await asyncio.to_thread(mng_tbls.dispose_engine)
         # NOTE: This is called in a task, so it needs its own AsyncSession
         session = LocalSession(client_id=client_user.client_id, engine=sql_engine)
         db = await session.open()
         try:
+            if dbt_project is None:
+                dbt_project = await crud_dbt.get_dbt_project(db=db, db_id=db_id)
+            # Ends the transaction so no connection is held idle while the client database is inspected
+            await db.commit()
+            mng_tbls = TableManager(conn_params=conn_params, schemas=schemas, verbose=verbose, dbt_project=dbt_project)
+            if not tables:
+                tables = await mng_tbls.get_db_tables()
+            # logger.debug("All tables found: %s", tables)
+            permitted_tables = await asyncio.to_thread(mng_tbls.ingest_table_names, permitted_only=True)
+            if verbose:
+                logger.debug("Permitted tables found: %s", permitted_tables)
+            await asyncio.to_thread(mng_tbls.dispose_engine)
             tables = await crud_table.upload_table_names(
                 db=db,
                 client_id=client_user.client_id,

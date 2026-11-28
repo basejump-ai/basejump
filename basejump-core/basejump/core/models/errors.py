@@ -102,6 +102,24 @@ class ReadOnlySQLError(Exception):
         super().__init__(READ_ONLY_SQL_ERROR.format(reason=reason))
 
 
+SQL_QUERY_TOO_LONG_ERROR = """The SQL query is {length:,} characters long. Queries longer than {max_length:,} \
+characters are not allowed, so it was not run. Write a shorter query."""
+
+
+class SQLQueryTooLongError(ReadOnlySQLError):
+    """Raised when SQL is longer than the longest query that may be run against a client database.
+
+    It is a ReadOnlySQLError so that everything that already refuses to run rejected SQL, and reports the
+    rejection to the LLM, treats it the same way.
+    """
+
+    def __init__(self, length: int, max_length: int):
+        self.length = length
+        self.max_length = max_length
+        self.reason = f"The query is {length:,} characters long and the limit is {max_length:,}."
+        Exception.__init__(self, SQL_QUERY_TOO_LONG_ERROR.format(length=length, max_length=max_length))
+
+
 class NoRelevantTables(Exception):
     pass
 
@@ -269,3 +287,11 @@ class ResultStreamError(Exception):
 
 class ResultDeleteError(Exception):
     """Raised when a stored result file could not be deleted for a reason other than it not existing."""
+
+
+class DbtArtifactError(ValueError):
+    """Raised when a dbt artifact (manifest.json or catalog.json) can't be read or isn't a dbt artifact."""
+
+
+class UnsupportedDbtArtifact(DbtArtifactError):
+    """Raised when a dbt artifact uses a schema version that isn't supported."""
