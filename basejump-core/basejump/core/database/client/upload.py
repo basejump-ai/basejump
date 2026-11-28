@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from basejump.core.common.config.logconfig import set_logging
 from basejump.core.database.result.store import ResultStore, S3ResultStore
-from basejump.core.models import models
+from basejump.core.models import errors, models
 
 logger = set_logging(handler_option="stream", name=__name__)
 
@@ -44,6 +44,8 @@ class TableUploader(ABC):
 
 class S3TableUploader(TableUploader):
     result_store: S3ResultStore
+    chunk_size = 1024 * 100  # Bytes read from the uploaded file at a time
+    upload_limit_in_mb = 100  # Uploaded files larger than this are rejected
 
     def __init__(self, result_store: S3ResultStore, upload_uuid: Optional[uuid.UUID] = None):
         super().__init__(result_store=result_store, upload_uuid=upload_uuid)
@@ -87,6 +89,9 @@ class S3TableUploader(TableUploader):
         # Upload file
         t1 = time.time()
 
+        # The store may have been used before, for a query or another upload
+        self.result_store.reset_upload_state()
+
         # Update the prefix since all files for Athena need to be in a single directory
         self.result_store.prefix = self.get_s3_upload_prefix()
 
@@ -96,7 +101,8 @@ class S3TableUploader(TableUploader):
         writer = csv.writer(text_wrapper)
 
         # Stream and write headers
-        chunk = await file.read(self.result_store.chunk_size)  # Small chunk to get headers
+        chunk = await file.read(self.chunk_size)  # Small chunk to get headers
+        bytes_read = len(chunk)
         text = chunk.decode("utf-8")
 
         # Initialize multipart upload
@@ -106,17 +112,22 @@ class S3TableUploader(TableUploader):
 
         # Process rest of file
         while chunk:
-            if buffer.tell() >= self.result_store.upload_size:
+            # upload_chunk empties the buffer once a part is sent. A part that fails stays in the buffer and is
+            # resent with the next one.
+            if buffer.tell() >= self.result_store.next_part_size:
                 self.result_store.upload_chunk(s3_file_key=file_name, buffer=buffer, text_wrapper=text_wrapper)
-                buffer.seek(0)
-                buffer.truncate()
 
             for row in csv.reader(text.splitlines()):
                 if len(headers) <= 5:
                     headers.append(row)
                 writer.writerow(row)
 
-            chunk = await file.read(self.result_store.chunk_size)
+            chunk = await file.read(self.chunk_size)
+            bytes_read += len(chunk)
+            if bytes_read > self.upload_limit_in_mb * self.result_store.bytes_in_a_mb:
+                logger.warning(f"Uploaded file is over the {self.upload_limit_in_mb} MB limit, aborting the upload")
+                self.result_store.cancel_multipart_upload(s3_file_key=file_name)
+                raise errors.UploadFileTooLarge(max_file_size=f"{self.upload_limit_in_mb} MB")
             text = chunk.decode("utf-8") if chunk else ""
 
         # Upload final chunk

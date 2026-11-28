@@ -1,4 +1,5 @@
 import asyncio
+import time
 import uuid
 from functools import cached_property
 from typing import Optional
@@ -126,21 +127,33 @@ class ClientQueryRecorder(ClientQueryRunner):
         # TODO: Parse and parameterize this SQL query
         # NOTE: This needs to stay as connect so no DDL statements get committed
 
+        result_uuid = uuid.uuid4()
+        start = time.perf_counter()
         with self.client_engine.connect() as client_db:
+            connected = time.perf_counter()
             try:
+                # Most drivers fetch every row during execute, so the execute time usually includes the fetch.
+                # Drivers that stream rows fetch them during store instead.
                 with client_db.execute(sa.text(self.sql_query)) as result:
+                    executed = time.perf_counter()
                     query_result = self.result_store.store(
                         result=result,
                         small_model_info=self.small_model_info,
                         initial_prompt=self.initial_prompt,
                         sql_query=self.sql_query,
-                        file_info=self.result_store.get_file_info(result_uuid=uuid.uuid4()),
+                        file_info=self.result_store.get_file_info(result_uuid=result_uuid),
                         callback_manager=self.callback_manager,
                     )
+                    stored = time.perf_counter()
             except Exception as e:
                 logger.error("Error running client sql query and storing results: %s", str(e))
                 client_db.rollback()
                 raise e
+        logger.info(
+            f"Client query {result_uuid} timing: connect {connected - start:.2f}s, "
+            f"execute {executed - connected:.2f}s, store {stored - executed:.2f}s, "
+            f"total {time.perf_counter() - start:.2f}s"
+        )
         return query_result
 
     async def astore_query_result(self) -> sch.QueryResult:
