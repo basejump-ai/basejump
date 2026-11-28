@@ -306,7 +306,12 @@ class TableManager:
                 table.description = table_comment
             # The table context is what gets stored and shown to the LLM, so a dbt description goes there unless
             # the table already has a context
-            if table_comment and isinstance(inspector, DbtInspector) and not table.context_str:
+            if (
+                table_comment
+                and not table.context_str
+                and isinstance(inspector, DbtInspector)
+                and inspector.get_relation(table_name=table.table_name, schema=table.table_schema_rendered)
+            ):
                 table.context_str = table_comment
         except NotImplementedError:
             logger.warning("Not implemented error for dialect not supporting comments")
