@@ -106,6 +106,24 @@ EXECUTABLE_COMMENTS = {
     "multiline": "SELECT 1 /*!50000\nDROP TABLE t\n*/",
 }
 
+# MySQL reads -- as two minus signs unless whitespace follows, so it runs what sqlglot sees as a comment
+MYSQL_DASHES_WITHOUT_SPACE = {
+    "lock": "SELECT id FROM sales.a WHERE id = 1 --1 FOR UPDATE",
+    "into_outfile": "SELECT 1 --1 INTO OUTFILE '/tmp/x'",
+    "arithmetic": "SELECT 5--2",
+    "after_real_comment": "SELECT 1 -- fine\n--1 FOR UPDATE",
+}
+
+MYSQL_DASH_COMMENTS = {
+    "space": "SELECT 1 -- note",
+    "tab": "SELECT 1 --\tnote",
+    "empty_line": "SELECT 1 --\nFROM sales.a",
+    "end_of_query": "SELECT 1 --",
+    "dashes_in_literal": "SELECT '--1 FOR UPDATE' AS note",
+    "block_comment": "SELECT 1 /*1 FOR UPDATE*/",
+    "hash_comment": "SELECT 1 #1 FOR UPDATE",
+}
+
 SNOWFLAKE_NEXTVAL = {
     "qualified": "SELECT s.nextval",
     "upper_case": "SELECT S.NEXTVAL",
@@ -140,6 +158,19 @@ def test_executable_comments_are_rejected_on_mysql_dialects(dialect, sql_query):
 @pytest.mark.parametrize("dialect", [dialect for dialect in DIALECTS if dialect not in MYSQL_DIALECTS])
 @pytest.mark.parametrize("sql_query", ["SELECT 1 /*!50000 note */", "SELECT 1 /*M! note */"])
 def test_executable_comment_syntax_is_an_ordinary_comment_elsewhere(dialect, sql_query):
+    read_only.ensure_read_only_sql(sql_query=sql_query, sqlglot_dialect=dialect)
+
+
+@pytest.mark.parametrize("dialect", MYSQL_DIALECTS)
+@pytest.mark.parametrize("sql_query", MYSQL_DASHES_WITHOUT_SPACE.values(), ids=MYSQL_DASHES_WITHOUT_SPACE.keys())
+def test_dashes_without_a_space_are_rejected_on_mysql_dialects(dialect, sql_query):
+    with pytest.raises(errors.ReadOnlySQLError, match="-- comment"):
+        read_only.ensure_read_only_sql(sql_query=sql_query, sqlglot_dialect=dialect)
+
+
+@pytest.mark.parametrize("dialect", MYSQL_DIALECTS)
+@pytest.mark.parametrize("sql_query", MYSQL_DASH_COMMENTS.values(), ids=MYSQL_DASH_COMMENTS.keys())
+def test_ordinary_comments_pass_on_mysql_dialects(dialect, sql_query):
     read_only.ensure_read_only_sql(sql_query=sql_query, sqlglot_dialect=dialect)
 
 

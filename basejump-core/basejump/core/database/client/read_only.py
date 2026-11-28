@@ -165,8 +165,8 @@ def _is_dialect(sqlglot_dialect: str, dialect_type: type[Dialect]) -> bool:
 
 
 def _check_comments(sql_query: str, sqlglot_dialect: str) -> None:
-    """Reject MySQL executable comments (/*! ... */ and /*M! ... */), which MySQL runs as SQL but sqlglot
-    treats as ordinary comments.
+    """Reject text that MySQL runs as SQL but sqlglot treats as a comment: executable comments (/*! ... */ and
+    /*M! ... */), and anything after a -- that is not followed by whitespace.
 
     Only MySQL and the dialects sqlglot derives from it are checked: elsewhere these are ordinary comments.
     """
@@ -182,6 +182,12 @@ def _check_comments(sql_query: str, sqlglot_dialect: str) -> None:
             # tell /*! from a line comment such as "-- !" or a block comment such as "/* ! */"
             if comment.startswith(("!", "M!")) and f"/*{comment}" in sql_query:
                 raise errors.ReadOnlySQLError("Executable comments (/*! ... */) are not allowed.")
+            # MySQL starts a comment at -- only when whitespace or a control character follows. Otherwise it
+            # reads two minus signs and runs the rest of the line, which sqlglot has dropped as a comment.
+            if comment and not (comment[0].isspace() or ord(comment[0]) < 32) and f"--{comment}" in sql_query:
+                raise errors.ReadOnlySQLError(
+                    "A -- comment must be followed by a space; without one MySQL runs the rest of the line."
+                )
 
 
 def _function_name(node: exp.Func) -> str:
