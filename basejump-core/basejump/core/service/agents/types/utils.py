@@ -1,10 +1,16 @@
+import codecs
+import csv
+import itertools
 import json
 import uuid
+from collections.abc import Iterable, Iterator
 from datetime import datetime
 from typing import Optional
 
+import sqlalchemy as sa
 from llama_index.core.callbacks import CallbackManager
 from llama_index.core.llms.function_calling import FunctionCallingLLM
+from sqlalchemy.engine.result import result_tuple
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from basejump.core.common.config.logconfig import set_logging
@@ -115,6 +121,41 @@ well as the same/similar axis ranges and/or format. Here is the visual informati
     return await crud_result.get_visual_result(db=db, visual_result_uuid=query_result.visual_result_uuid)
 
 
+def _iter_csv_lines(chunks: Iterable[bytes]) -> Iterator[str]:
+    """Turn the byte chunks of a UTF-8 file into lines, wherever the chunk boundaries fall.
+
+    Lines keep their line ending, which csv.reader needs to read a quoted field that spans lines. A chunk is
+    only taken from the iterable once the lines before it have been consumed.
+    """
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    pending = ""
+    for chunk in chunks:
+        pending += decoder.decode(chunk)
+        *lines, pending = pending.split("\n")
+        for line in lines:
+            yield line + "\n"
+    pending += decoder.decode(b"", final=True)
+    if pending:
+        yield pending
+
+
+def read_csv_rows(chunks: Iterable[bytes], max_rows: int) -> list[sa.Row]:
+    """Read up to max_rows rows, the header included, from the start of a CSV file given as byte chunks.
+
+    The chunks can be of any size and can end in the middle of a row or of a character. No more chunks are
+    taken than the rows need. Closing the source of the chunks is left to the caller.
+    """
+    csv_rows = (row for row in csv.reader(_iter_csv_lines(chunks)) if row)
+    rows: list[sa.Row] = []
+    header: list[str] = []
+    for csv_row in itertools.islice(csv_rows, max_rows):
+        header = header or csv_row
+        # The header names the fields of each row. A row of another length gets its positions as names.
+        fields = header if len(csv_row) == len(header) else [str(position) for position in range(len(csv_row))]
+        rows.append(result_tuple(fields)(csv_row))
+    return rows
+
+
 async def refresh_results(
     db: AsyncSession,
     llm: FunctionCallingLLM,
@@ -141,13 +182,13 @@ async def refresh_results(
     # The result file was just written by refresh_result, so ResultNotFoundError and ResultStreamError are real
     # failures and are left to propagate. An empty file gives no rows.
     try:
-        rows_base = next(stream_gen, b"")
+        # The header and the rows the AI gets to preview
+        rows = read_csv_rows(chunks=stream_gen, max_rows=constants.AI_RESULT_PREVIEW_CT + 1)
     finally:
         stream_gen.close()
-    rows = [tuple(row.split(",")) for row in rows_base.decode("utf-8").splitlines()]
     message_query_result = sch.MessageQueryResult.from_orm(result)
     query_res = sch.QueryResult(
-        query_result=rows[: constants.AI_RESULT_PREVIEW_CT],
+        query_result=rows,
         preview_row_ct=constants.AI_RESULT_PREVIEW_CT,
         num_rows=result.row_num_total,
         num_cols=1,  # just a placeholder since it isn't used in the prompt

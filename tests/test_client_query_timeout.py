@@ -12,6 +12,7 @@ are skipped otherwise.
 import asyncio
 import os
 import sqlite3
+import threading
 import time
 import uuid
 from types import SimpleNamespace
@@ -68,6 +69,12 @@ def quick_cancel_retry(monkeypatch):
     monkeypatch.setattr(query_module, "CANCEL_RETRY_SECONDS", 0.1)
 
 
+async def stopped_in_background() -> None:
+    """Wait for the statements that cancelled tasks left stopping in the background."""
+    while query_module._BACKGROUND_STOPS:
+        await asyncio.gather(*query_module._BACKGROUND_STOPS)
+
+
 def make_runner(engine, sql_query: str) -> ClientQueryRunner:
     runner = ClientQueryRunner.__new__(ClientQueryRunner)
     runner.__dict__["sql_query"] = sql_query
@@ -106,6 +113,10 @@ class FakeS3:
 
     def list_parts(self, Bucket, Key, UploadId):
         return {"Parts": list(self.parts[UploadId])}
+
+    def delete_object(self, Bucket, Key):
+        self.objects.pop(Key, None)
+        return {}
 
 
 def make_recorder(engine, sql_query: str, fake_s3: FakeS3) -> ClientQueryRecorder:
@@ -152,7 +163,65 @@ async def test_cancelling_the_task_interrupts_the_statement_and_propagates(engin
     with pytest.raises(asyncio.CancelledError):
         await task
     assert time.monotonic() - start < 5
+    await stopped_in_background()
     assert sqlite_connections.all_closed()
+
+
+async def test_cancelling_the_task_does_not_wait_for_a_worker_that_cannot_be_stopped(monkeypatch):
+    """A worker that is still connecting has nothing to cancel on the driver; the task is cancelled regardless."""
+    monkeypatch.setattr(query_module, "CANCEL_GRACE_SECONDS", 3)
+    connecting = threading.Event()
+    release = threading.Event()
+    statements: list[statement_module.RunningStatement] = []
+
+    def blocked_connecting(statement):
+        statements.append(statement)
+        connecting.set()
+        assert release.wait(timeout=10)
+        raise RuntimeError("could not connect")
+
+    task = asyncio.create_task(query_module.run_stoppable(blocked_connecting, timeout=60))
+    while not connecting.is_set():
+        await asyncio.sleep(0.01)
+    start = time.monotonic()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert time.monotonic() - start < 1
+    # The stop is still sent and repeated in the background, and held on to until the worker ends
+    assert len(query_module._BACKGROUND_STOPS) == 1
+    await asyncio.sleep(0.3)
+    assert statements[0].stop_requested
+    release.set()
+    await stopped_in_background()
+    assert not query_module._BACKGROUND_STOPS
+
+
+async def test_cancelling_during_the_wait_after_a_timeout_propagates_at_once(monkeypatch):
+    monkeypatch.setattr(query_module, "CANCEL_GRACE_SECONDS", 3)
+    release = threading.Event()
+    discarded: list[str] = []
+
+    def uninterruptible(statement):
+        assert release.wait(timeout=10)
+        return "stored"
+
+    task = asyncio.create_task(query_module.run_stoppable(uninterruptible, timeout=0.2, discard=discarded.append))
+    await asyncio.sleep(0.5)  # Past the time limit, waiting for the worker
+    assert not task.done()
+    start = time.monotonic()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert time.monotonic() - start < 1
+    release.set()
+    await stopped_in_background()
+    # The worker's outcome is still collected: nobody is waiting for its result, so it is discarded
+    for _ in range(100):
+        if discarded:
+            break
+        await asyncio.sleep(0.02)
+    assert discarded == ["stored"]
 
 
 async def test_cancel_inside_an_outer_timeout_becomes_that_timeout(engine, sqlite_connections):
@@ -160,6 +229,7 @@ async def test_cancel_inside_an_outer_timeout_becomes_that_timeout(engine, sqlit
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(0.3):
             await runner.arun_client_query(timeout=60)
+    await stopped_in_background()
     assert sqlite_connections.all_closed()
 
 
@@ -196,7 +266,8 @@ async def test_timeout_while_storing_aborts_the_multipart_upload(engine, sqlite_
     assert time.monotonic() - start < 5
     assert fake_s3.aborted, "the open multipart upload should have been aborted"
     assert all(not parts for parts in fake_s3.parts.values())
-    assert not any(key.endswith(".csv") and "preview" not in key for key in fake_s3.objects)
+    # Neither the result nor the preview saved at row 100 is left behind
+    assert fake_s3.objects == {}
     assert sqlite_connections.all_closed()
 
 
@@ -208,7 +279,9 @@ async def test_cancel_while_storing_aborts_the_multipart_upload(engine, sqlite_c
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    await stopped_in_background()
     assert fake_s3.aborted
+    assert fake_s3.objects == {}
     assert sqlite_connections.all_closed()
 
 
@@ -373,6 +446,7 @@ async def test_postgres_task_cancel_cancels_pg_sleep_on_the_server(postgres_engi
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    await stopped_in_background()
     assert running_sleeps(postgres_engine, marker) == 0
 
 

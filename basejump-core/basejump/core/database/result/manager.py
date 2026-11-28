@@ -22,6 +22,9 @@ logger = set_logging(handler_option="stream", name=__name__)
 # Error codes S3 returns when the requested object (or, for HEAD requests, its key) does not exist
 S3_MISSING_OBJECT_CODES = {"NoSuchKey", "404", "NotFound"}
 
+# Size in bytes of the chunks a result file is streamed in
+STREAM_CHUNK_SIZE = 1024 * 1024
+
 
 def _is_s3_missing_object(error: ClientError) -> bool:
     return error.response.get("Error", {}).get("Code") in S3_MISSING_OBJECT_CODES
@@ -124,7 +127,8 @@ class LocalResultManager(ResultManager):
     def stream_result(self) -> Iterator:
         try:
             with open(self.result_file_path, "rb") as file:
-                yield from file
+                while chunk := file.read(STREAM_CHUNK_SIZE):
+                    yield chunk
         except FileNotFoundError as e:
             logger.warning(f"File not found: {self.result_file_path}")
             raise errors.ResultNotFoundError(f"Result file not found: {self.result_file_path}") from e
@@ -208,7 +212,6 @@ class S3ResultManager(ResultManager):
 
     def stream_result(self) -> Iterator:
         """Generator to stream a file from S3."""
-        chunk_size = 1024 * 1024
         file_stream = None
         try:
             s3_key, bucket = self.get_s3_info_from_filepath()
@@ -219,7 +222,7 @@ class S3ResultManager(ResultManager):
 
             # Read and yield chunks of the file
             while True:
-                chunk = file_stream.read(chunk_size)
+                chunk = file_stream.read(STREAM_CHUNK_SIZE)
                 if not chunk:
                     break
                 yield chunk

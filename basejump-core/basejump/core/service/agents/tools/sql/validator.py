@@ -245,6 +245,12 @@ table, but you miscapitalized it/them: {", ".join(miscapitalized_columns)}'
         # Add results to db_column.filters
         db_column.filters = db_utils.get_query_column_values(query_result=query_result)
 
+    @staticmethod
+    def _get_filter_pattern(filter_value: str) -> re.Pattern[str]:
+        """Pattern for a whole database value: % stands for any run of characters, everything else is literal."""
+        literal_parts = [re.escape(part) for part in str(filter_value).split("%")]
+        return re.compile(".*".join(literal_parts), flags=re.DOTALL)
+
     def _compare_column_filters(self, llm_feedback: str, column: sch.DBColumn, db_column: sch.DBColumn):
         # Compare the filters - verify that it choose one of the columns in the table or used fuzzy match
         db_filters_ct = len(db_column.filters)
@@ -265,12 +271,12 @@ table, but you miscapitalized it/them: {", ".join(miscapitalized_columns)}'
                     attempted_fuzzy_match = False
                     if "%" in filter_:
                         attempted_fuzzy_match = True
-                    match = False
-                    for db_filter in db_column.filters:
-                        # Replace any % with a .* greedy search
-                        regexed_filter = filter_.replace("%", ".*")
-                        if re.fullmatch(regexed_filter, db_filter):
-                            match = True
+                    filter_pattern = self._get_filter_pattern(filter_value=filter_)
+                    # A NULL in the database matches no filter value, the same as in SQL
+                    match = any(
+                        db_filter is not None and filter_pattern.fullmatch(str(db_filter))
+                        for db_filter in db_column.filters
+                    )
                     if not match:
                         raise _FilterMismatch
             except _FilterMismatch:

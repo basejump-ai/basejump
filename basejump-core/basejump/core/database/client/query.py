@@ -3,7 +3,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from functools import cached_property
+from functools import cached_property, partial
 from typing import Callable, Iterator, Optional, TypeVar, cast
 
 import sqlalchemy as sa
@@ -30,6 +30,8 @@ CANCEL_RETRY_SECONDS = 2
 
 # Cancels run on their own threads, since the default executor may be full of the statements being cancelled
 _CANCEL_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sql-cancel")
+# Tasks that keep stopping a statement after its caller was cancelled, held here so they are not garbage collected
+_BACKGROUND_STOPS: set[asyncio.Task] = set()
 
 T = TypeVar("T")
 
@@ -51,19 +53,43 @@ def _stopped_as_timeout(statement: RunningStatement) -> Iterator[None]:
         raise
 
 
-def _log_stopped_worker(worker: "asyncio.Future") -> None:
-    """Retrieve the outcome of a worker whose statement was stopped, so it is not reported as unhandled."""
+def _discard_result(discard: Callable[[T], None], result: T) -> None:
+    try:
+        discard(result)
+    except Exception as e:
+        logger.warning("Error discarding the result of a stopped SQL statement: %s", str(e))
+
+
+def _log_stopped_worker(worker: "asyncio.Future", discard: Optional[Callable] = None) -> None:
+    """Retrieve the outcome of a worker whose statement was stopped, so it is not reported as unhandled.
+
+    A worker that finished anyway has a result that no caller is waiting for, which is handed to `discard`.
+    """
     if worker.cancelled():
         return
     if exc := worker.exception():
         logger.info("Stopped SQL statement ended with: %s", str(exc))
+        return
+    if discard is None:
+        return
+    logger.info("Stopped SQL statement finished anyway, discarding its result")
+    try:
+        # On a thread, since discarding may call S3 and this runs on the event loop
+        _CANCEL_EXECUTOR.submit(_discard_result, discard, worker.result())
+    except RuntimeError as e:
+        # The executor no longer takes work once the interpreter is shutting down
+        logger.warning("Unable to discard the result of a stopped SQL statement: %s", str(e))
 
 
-async def _stop_statement(statement: RunningStatement, worker: "asyncio.Future") -> None:
-    """Cancel the statement on the database and wait, for a bounded time, for its worker thread to finish."""
+async def _stop_statement(
+    statement: RunningStatement, worker: "asyncio.Future", pending_cancel: Optional[asyncio.Future] = None
+) -> None:
+    """Cancel the statement on the database and wait, for a bounded time, for its worker thread to finish.
+
+    `pending_cancel` is a cancel the caller has already sent.
+    """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + CANCEL_GRACE_SECONDS
-    pending_cancel: Optional[asyncio.Future] = None
     while not worker.done():
         remaining = deadline - loop.time()
         if remaining <= 0:
@@ -75,14 +101,44 @@ async def _stop_statement(statement: RunningStatement, worker: "asyncio.Future")
         if pending_cancel is None or pending_cancel.done():
             pending_cancel = loop.run_in_executor(_CANCEL_EXECUTOR, statement.cancel)
         await asyncio.wait({worker}, timeout=min(CANCEL_RETRY_SECONDS, remaining))
-    worker.add_done_callback(_log_stopped_worker)
 
 
-async def run_stoppable(run: Callable[[RunningStatement], T], timeout: float) -> T:
+def _stop_statement_in_background(
+    statement: RunningStatement, worker: "asyncio.Future", discard: Optional[Callable] = None
+) -> None:
+    """Cancel the statement on the database without waiting for its worker thread, for a caller that was cancelled.
+
+    Nothing is awaited here, so a cancelled caller is not held up by a worker that cannot be interrupted yet (still
+    connecting, or in an upload) and a second cancel cannot skip any of it.
+    """
+    worker.add_done_callback(partial(_log_stopped_worker, discard=discard))
+    if worker.done():
+        return
+    loop = asyncio.get_running_loop()
+    try:
+        first_cancel = loop.run_in_executor(_CANCEL_EXECUTOR, statement.cancel)
+    except RuntimeError as e:
+        # The executor no longer takes work once the interpreter is shutting down
+        logger.warning("Unable to cancel the SQL statement: %s", str(e))
+        return
+    # Repeats the cancel until the worker finishes, in case the first one arrived before the statement started
+    stop_task = loop.create_task(_stop_statement(statement=statement, worker=worker, pending_cancel=first_cancel))
+    _BACKGROUND_STOPS.add(stop_task)
+    stop_task.add_done_callback(_BACKGROUND_STOPS.discard)
+
+
+async def run_stoppable(
+    run: Callable[[RunningStatement], T], timeout: float, discard: Optional[Callable[[T], None]] = None
+) -> T:
     """Run a client query in a worker thread with a time limit that stops the statement on the database.
 
-    When the limit is reached a SQLTimeoutError is raised; when the awaiting task is cancelled, CancelledError
-    is raised. In both cases the statement is cancelled through its driver first.
+    When the limit is reached the statement is cancelled through its driver and its worker is given a bounded time
+    to finish; a SQLTimeoutError is then raised, unless the worker finished successfully in that time, in which
+    case its result is returned. When the awaiting task is cancelled, the cancel is sent to the driver and
+    CancelledError is raised at once, without waiting for the worker.
+
+    `discard` is called, on another thread, with the result of a worker that finished after its caller had been
+    given an error, so that anything the worker stored can be deleted.
     """
     statement = RunningStatement(timeout=timeout)
     worker = asyncio.ensure_future(asyncio.to_thread(run, statement))
@@ -94,13 +150,23 @@ async def run_stoppable(run: Callable[[RunningStatement], T], timeout: float) ->
     except TimeoutError:
         if not timer.expired():
             raise  # Raised by the worker
-        await _stop_statement(statement=statement, worker=worker)
+        try:
+            await _stop_statement(statement=statement, worker=worker)
+        except asyncio.CancelledError:
+            logger.info("Cancelled while stopping the SQL statement that reached its time limit")
+            _stop_statement_in_background(statement=statement, worker=worker, discard=discard)
+            raise
+        if worker.done() and not worker.cancelled() and worker.exception() is None:
+            # The worker was past the point where it can be stopped and has finished its work, so use it
+            logger.info("The SQL statement finished while it was being stopped for its time limit")
+            return worker.result()
+        worker.add_done_callback(partial(_log_stopped_worker, discard=discard))
         error_msg = timeout_message(timeout)
         logger.error(error_msg)
         raise sch.SQLTimeoutError(error_msg) from None
     except asyncio.CancelledError:
         logger.info("Cancelling the running SQL statement")
-        await _stop_statement(statement=statement, worker=worker)
+        _stop_statement_in_background(statement=statement, worker=worker, discard=discard)
         raise
 
 
@@ -275,6 +341,10 @@ class ClientQueryRecorder(ClientQueryRunner):
         support async
 
         Raises SQLTimeoutError after `timeout` seconds. The statement is cancelled on the database at that point,
-        and also when the awaiting task is cancelled; an S3 upload in progress is aborted.
+        and also when the awaiting task is cancelled; an S3 upload in progress is aborted, and a result that is
+        stored after the caller was given an error is deleted.
         """
-        return await run_stoppable(self._store_query_result, timeout=timeout)
+        return await run_stoppable(self._store_query_result, timeout=timeout, discard=self._discard_stored)
+
+    def _discard_stored(self, query_result: sch.QueryResult) -> None:
+        self.result_store.discard(query_result)

@@ -189,6 +189,11 @@ Metric Value: {self.metric_value}\n
     def clean_row(self, row):
         return [str(cell).replace("\n", "\\n").replace("\r", "") for cell in row]
 
+    def discard(self, query_result: sch.QueryResult) -> None:
+        """Delete the files of a stored result that nobody will use, such as one whose query was stopped while
+        it finished storing. Errors are logged, not raised. Stores that do not override this keep the files."""
+        logger.debug("This result store does not delete discarded results: %s", query_result.result_file_path)
+
 
 class LocalResultStore(ResultStore):
     def __init__(
@@ -295,6 +300,13 @@ class LocalResultStore(ResultStore):
 
     def get_result_manager(self, result_file_path: str):
         return manager.LocalResultManager(result_file_path=result_file_path)
+
+    def discard(self, query_result: sch.QueryResult) -> None:
+        for file_path in (query_result.result_file_path, query_result.preview_file_path):
+            try:
+                pathlib.Path(file_path).unlink(missing_ok=True)
+            except OSError as e:
+                logger.warning(f"Error deleting the discarded result file {file_path}: {str(e)}")
 
     def save_preview(
         self,
@@ -448,8 +460,10 @@ class S3ResultStore(ResultStore):
         columns = result.keys()
         csv_writer.writerow(columns)  # Write column names as header
 
-        # An error part way, such as the query being cancelled, deletes the parts uploaded so far
-        with self._cancel_upload_on_error(s3_file_key=file_info.file_name):
+        # An error part way, such as the query being cancelled, deletes the parts and the preview uploaded so far
+        with self._cancel_upload_on_error(
+            s3_file_key=file_info.file_name, preview_file_name=file_info.preview_file_name
+        ):
             # Process rows one by one and upload in chunks
             # HACK: Use pagination since server-side cursors aren't available for redshift
             for row in result:
@@ -498,13 +512,19 @@ class S3ResultStore(ResultStore):
                 )
         if self.counter == 1:
             metric_start = time.perf_counter()
-            self.get_metric_value(
-                small_model_info=small_model_info,
-                initial_prompt=initial_prompt,
-                sql_query=sql_query,
-                buffer=buffer,
-                callback_manager=callback_manager,
-            )
+            try:
+                self.get_metric_value(
+                    small_model_info=small_model_info,
+                    initial_prompt=initial_prompt,
+                    sql_query=sql_query,
+                    buffer=buffer,
+                    callback_manager=callback_manager,
+                )
+            except BaseException:
+                # Both files are in S3 by now and the caller gets no result that points at them
+                logger.warning("Formatting the metric stopped with an error, deleting the stored result")
+                self._delete_objects(s3_file_keys=[file_info.file_name, file_info.preview_file_name])
+                raise
             self.metric_seconds = time.perf_counter() - metric_start
         total_seconds = time.perf_counter() - start
         logger.info(
@@ -520,18 +540,38 @@ class S3ResultStore(ResultStore):
         )
 
     @contextmanager
-    def _cancel_upload_on_error(self, s3_file_key: str) -> Iterator[None]:
-        """Delete the parts of an unfinished multipart upload when storing stops with an error, so no incomplete
-        upload is left open in S3. AbortMultipartUpload has already deleted them."""
+    def _cancel_upload_on_error(self, s3_file_key: str, preview_file_name: str) -> Iterator[None]:
+        """Delete what was uploaded so far when storing stops with an error, so S3 is left with no incomplete
+        upload and no preview of a result that was never stored. The original error is always the one raised."""
         try:
             yield
-        except errors.AbortMultipartUpload:
-            raise
-        except BaseException:
-            if self.multipart_upload:
+        except BaseException as e:
+            # AbortMultipartUpload has already deleted its parts
+            if self.multipart_upload and not isinstance(e, errors.AbortMultipartUpload):
                 logger.warning("Storing the result stopped with an error, aborting the multipart upload")
                 self.cancel_multipart_upload(s3_file_key=s3_file_key)
+            if self.saved_preview:
+                # The preview is its own object, written before the rest of the result
+                self._delete_objects(s3_file_keys=[preview_file_name])
             raise
+
+    def _delete_objects(self, s3_file_keys: list[str]) -> None:
+        """Delete objects that no result points at. S3 errors are logged, not raised, so the caller can report
+        its own."""
+        for s3_file_key in s3_file_keys:
+            try:
+                self.s3_client.delete_object(Bucket=self.bucket_name, Key=s3_file_key)
+            except Exception as e:
+                logger.warning(f"Error deleting {s3_file_key} from S3: {str(e)}")
+
+    def discard(self, query_result: sch.QueryResult) -> None:
+        folder_path = self.get_file_path(file_name="")
+        self._delete_objects(
+            s3_file_keys=[
+                file_path.removeprefix(folder_path)
+                for file_path in (query_result.result_file_path, query_result.preview_file_path)
+            ]
+        )
 
     def get_result_manager(self, result_file_path: str):
         return manager.S3ResultManager(result_file_path=result_file_path, aws_s3_config=self.aws_s3_config)

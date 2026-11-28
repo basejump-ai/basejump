@@ -37,6 +37,12 @@ ALLOWED = {
     ),
     "keywords_in_comments": "SELECT id /* ; DROP TABLE t */ FROM sales.a -- ; DELETE FROM t",
     "optimizer_hint_comment": "SELECT /*+ hint */ id FROM sales.a",
+    "line_comment_starting_with_bang": "SELECT 1 -- ! important",
+    "block_comment_with_bang_after_space": "SELECT 1 /* ! important */",
+    "executable_comment_in_literal": "SELECT '/*! DROP TABLE t */' AS note",
+    "column_with_nextval_in_name": "SELECT o.nextval_id, o.next_value FROM sales.orders o",
+    "unqualified_nextval_column": "SELECT nextval FROM sales.orders",
+    "lock_named_columns": "SELECT o.get_lock_ct, o.pg_advisory_lock FROM sales.orders o",
 }
 
 REJECTED = {
@@ -80,10 +86,34 @@ REJECTED = {
     "explain_analyze_delete": "EXPLAIN ANALYZE DELETE FROM sales.customers",
     "vacuum": "VACUUM",
     "values": "VALUES (1)",
-    "mysql_executable_comment": "SELECT 1 /*! INTO OUTFILE '/tmp/x' */",
     "function_that_runs_sql": "SELECT * FROM OPENQUERY(srv, 'DELETE FROM t')",
     "function_with_side_effects": "SELECT setval('sales.seq', 1)",
+    "advisory_lock": "SELECT pg_advisory_lock(1)",
+    "try_advisory_xact_lock": "SELECT pg_try_advisory_xact_lock(1, 2) FROM sales.customers",
+    "large_object_write": "SELECT lowrite(0, 'x')",
+    "named_lock": "SELECT GET_LOCK('basejump', 10)",
+    "notify": "SELECT pg_notify('channel', 'payload')",
     "unparsable": "SELEC id FRM sales.customers",
+}
+
+MYSQL_DIALECTS = ["mysql", "doris", "singlestore", "starrocks"]
+
+EXECUTABLE_COMMENTS = {
+    "versioned": "SELECT 1 /*!50000 DROP TABLE t */",
+    "unversioned": "SELECT 1 /*! INTO OUTFILE '/tmp/x' */",
+    "mariadb": "SELECT 1 /*M!100100 , SLEEP(10) */",
+    "after_harmless_comments": "SELECT 1 -- ! fine\n/* ! fine */ /*!50000 DROP TABLE t */",
+    "multiline": "SELECT 1 /*!50000\nDROP TABLE t\n*/",
+}
+
+SNOWFLAKE_NEXTVAL = {
+    "qualified": "SELECT s.nextval",
+    "upper_case": "SELECT S.NEXTVAL",
+    "fully_qualified": "SELECT db.sales.seq.nextval",
+    "deeply_qualified": "SELECT a.b.c.seq.NextVal",
+    "quoted": 'SELECT "seq"."NEXTVAL"',
+    "in_subquery": "SELECT id FROM sales.a WHERE id > (SELECT s.nextval)",
+    "in_from_generator": "SELECT s.nextval FROM TABLE(GENERATOR(ROWCOUNT => 3))",
 }
 
 
@@ -98,6 +128,35 @@ def test_read_only_queries_pass(dialect, sql_query):
 def test_non_read_only_queries_are_rejected(dialect, sql_query):
     with pytest.raises(errors.ReadOnlySQLError):
         read_only.ensure_read_only_sql(sql_query=sql_query, sqlglot_dialect=dialect)
+
+
+@pytest.mark.parametrize("dialect", MYSQL_DIALECTS)
+@pytest.mark.parametrize("sql_query", EXECUTABLE_COMMENTS.values(), ids=EXECUTABLE_COMMENTS.keys())
+def test_executable_comments_are_rejected_on_mysql_dialects(dialect, sql_query):
+    with pytest.raises(errors.ReadOnlySQLError, match="Executable comments"):
+        read_only.ensure_read_only_sql(sql_query=sql_query, sqlglot_dialect=dialect)
+
+
+@pytest.mark.parametrize("dialect", [dialect for dialect in DIALECTS if dialect not in MYSQL_DIALECTS])
+@pytest.mark.parametrize("sql_query", ["SELECT 1 /*!50000 note */", "SELECT 1 /*M! note */"])
+def test_executable_comment_syntax_is_an_ordinary_comment_elsewhere(dialect, sql_query):
+    read_only.ensure_read_only_sql(sql_query=sql_query, sqlglot_dialect=dialect)
+
+
+@pytest.mark.parametrize("sql_query", SNOWFLAKE_NEXTVAL.values(), ids=SNOWFLAKE_NEXTVAL.keys())
+def test_snowflake_sequence_nextval_is_rejected(sql_query):
+    with pytest.raises(errors.ReadOnlySQLError, match="NEXTVAL"):
+        read_only.ensure_read_only_sql(sql_query=sql_query, sqlglot_dialect="snowflake")
+
+
+def test_nextval_column_is_allowed_where_it_is_not_a_sequence_read():
+    """Only Snowflake reads a sequence with seq.NEXTVAL; elsewhere it is a column that happens to have that name."""
+    read_only.ensure_read_only_sql(sql_query="SELECT o.nextval FROM sales.orders o", sqlglot_dialect="postgres")
+
+
+def test_sql_server_next_value_for_is_rejected():
+    with pytest.raises(errors.ReadOnlySQLError):
+        read_only.ensure_read_only_sql(sql_query="SELECT NEXT VALUE FOR dbo.seq", sqlglot_dialect="tsql")
 
 
 @pytest.mark.parametrize("database_type", enums.DB_TYPE_TO_SQLGLOT_DIALECT_LKUP.keys())

@@ -257,14 +257,14 @@ def test_refresh_results_propagates_stream_errors(error):
             run_refresh_results(FakeResultManager(error=error))
 
 
-def test_refresh_results_closes_stream_after_first_chunk():
+def test_refresh_results_reads_rows_across_chunks_and_closes_stream():
     result_manager = FakeResultManager(chunks=[b"a,b\n1,2\n", b"3,4\n"])
     with (
         mock.patch.object(agent_utils.sch.MessageQueryResult, "from_orm"),
         mock.patch.object(agent_utils.sch, "QueryResult") as query_result_cls,
     ):
         run_refresh_results(result_manager)
-    assert query_result_cls.call_args.kwargs["query_result"] == [("a", "b"), ("1", "2")]
+    assert query_result_cls.call_args.kwargs["query_result"] == [("a", "b"), ("1", "2"), ("3", "4")]
     assert result_manager.closed
 
 
