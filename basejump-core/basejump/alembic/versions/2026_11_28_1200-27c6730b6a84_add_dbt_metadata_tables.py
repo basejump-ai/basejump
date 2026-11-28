@@ -38,16 +38,17 @@ def client_views_sql(create: bool) -> str:
     """
     statements = []
     for table in TABLES:
+        # Built with quote_ident and || rather than format(), since alembic doubles % signs in offline mode
         if create:
             statements.append(
-                "EXECUTE format('CREATE VIEW %I."
+                "EXECUTE 'CREATE VIEW ' || quote_ident(client_schema) || '."
                 + table
                 + " WITH (security_invoker=TRUE) AS SELECT * FROM connect."
                 + table
-                + " WHERE client_id = %s', client_schema, substring(client_schema from 8)::int);"
+                + " WHERE client_id = ' || substring(client_schema from 8)::int;"
             )
         else:
-            statements.append("EXECUTE format('DROP VIEW IF EXISTS %I." + table + "', client_schema);")
+            statements.append("EXECUTE 'DROP VIEW IF EXISTS ' || quote_ident(client_schema) || '." + table + "';")
     body = "\n        ".join(statements)
     return f"""
 DO $$
@@ -59,7 +60,7 @@ BEGIN
     LOOP
         {body}
     END LOOP;
-END $$;
+END $$
 """
 
 

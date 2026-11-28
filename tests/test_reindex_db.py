@@ -10,6 +10,7 @@ are replaced with mocks, while index_db, upload_table_names and process_db_table
 import asyncio
 import itertools
 import uuid
+from typing import Optional
 from unittest import mock
 
 import pytest
@@ -69,7 +70,11 @@ def make_table_manager(tables: list[sch.SQLTable]) -> mock.Mock:
 
 
 def run_reindex_db(
-    stored_tables: list[sch.GetSQLTable], client_tables: list[sch.SQLTable], indexer: mock.Mock
+    stored_tables: list[sch.GetSQLTable],
+    client_tables: list[sch.SQLTable],
+    indexer: mock.Mock,
+    dbt_project=None,
+    table_manager_calls: Optional[list] = None,
 ) -> tuple[sch.IndexedTables, list[FakeSession]]:
     sessions: list[FakeSession] = []
 
@@ -79,6 +84,8 @@ def run_reindex_db(
 
     # The class is replaced so no client database is contacted, but formatting stays the real one
     table_manager_cls = mock.Mock(return_value=make_table_manager(client_tables))
+    if table_manager_calls is not None:
+        table_manager_calls.append(table_manager_cls)
     table_manager_cls.format_table_info = index.TableManager.format_table_info
     next_tbl_id = itertools.count(1)
     with (
@@ -87,6 +94,7 @@ def run_reindex_db(
         mock.patch.object(index.sch.GetSQLTable, "from_orm", side_effect=lambda table: table),
         mock.patch.object(index, "DBTableIndexer", return_value=indexer),
         mock.patch.object(index, "TableManager", table_manager_cls),
+        mock.patch.object(index.crud_dbt, "get_dbt_project", mock.AsyncMock(return_value=dbt_project)),
         mock.patch.object(
             index.crud_table.crud_utils, "get_next_val", mock.AsyncMock(side_effect=lambda **kwargs: next(next_tbl_id))
         ),
@@ -156,3 +164,17 @@ def test_reindex_db_database_with_no_tables_raises_no_tables_found():
     sessions = exc_info.value.sessions
     assert len(sessions) == 2
     assert all(session.closed for session in sessions)
+
+
+def test_reindex_db_from_scratch_describes_the_tables_with_the_stored_dbt_metadata():
+    client_tables = [client_table("public.orders")]
+    dbt_project = mock.Mock()
+    table_manager_calls: list = []
+    run_reindex_db(
+        stored_tables=[],
+        client_tables=client_tables,
+        indexer=make_indexer(),
+        dbt_project=dbt_project,
+        table_manager_calls=table_manager_calls,
+    )
+    assert table_manager_calls[0].call_args.kwargs["dbt_project"] is dbt_project

@@ -1,0 +1,73 @@
+version: 2
+models:
+  - name: customers
+    description: One row per customer.
+    config:
+      contract: {enforced: true}
+    columns:
+      - name: customer_id
+        data_type: integer
+        description: The customer's ID.
+        constraints:
+          - type: not_null
+          - type: primary_key
+      - name: first_name
+        data_type: varchar
+      - name: Customer_Status
+        quote: true
+        data_type: varchar
+        description: Lifecycle status.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['active', 'churned']
+  - name: orders
+    description: "{{ doc('orders_doc') }}"
+    config:
+      contract: {enforced: true}
+    constraints:
+      - type: foreign_key
+        columns: [customer_id]
+        to: ref('customers')
+        to_columns: [customer_id]
+    columns:
+      - name: order_id
+        data_type: integer
+        data_tests: [unique, not_null]
+      - name: customer_id
+        data_type: integer
+      - name: status
+        data_type: varchar
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['placed', 'shipped', 'returned']
+          - accepted_values:
+              arguments:
+                values: ['placed', 'shipped']
+              config:
+                where: "amount > 15"
+          - dbt_expectations.expect_column_values_to_be_in_set:
+              arguments:
+                value_set: ['placed', 'shipped', 'returned', 'lost']
+              config:
+                severity: warn
+      - name: amount
+        data_type: integer
+        data_tests:
+          - dbt_expectations.expect_column_values_to_be_between:
+              arguments:
+                min_value: 0
+      - name: is_returned
+        data_type: integer
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [0, 1]
+                quote: false
+sources:
+  - name: crm
+    schema: main
+    tables:
+      - name: raw_customers
+        description: Customers as exported from the CRM.

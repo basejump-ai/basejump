@@ -132,20 +132,24 @@ class DbtProject(BaseModel):
         default_factory=dict, description="Counts of what was read and what was skipped, for reporting."
     )
 
-    _by_unique_id: Optional[dict[str, DbtRelation]] = PrivateAttr(default=None)
-    _by_name: Optional[dict[tuple[str, str], list[DbtRelation]]] = PrivateAttr(default=None)
+    # Positions in relations, so the lookups stay right in a copy of the project
+    _by_unique_id: dict[str, int] = PrivateAttr(default_factory=dict)
+    _by_name: dict[tuple[str, str], list[int]] = PrivateAttr(default_factory=dict)
+    _indexed_count: Optional[int] = PrivateAttr(default=None)
 
-    def _build_lookups(self) -> None:
-        self._by_unique_id = {relation.unique_id: relation for relation in self.relations}
-        by_name: dict[tuple[str, str], list[DbtRelation]] = defaultdict(list)
-        for relation in self.relations:
-            by_name[(relation.schema_name.casefold(), relation.identifier.casefold())].append(relation)
-        self._by_name = dict(by_name)
+    def _lookups(self) -> tuple[dict[str, int], dict[tuple[str, str], list[int]]]:
+        if self._indexed_count != len(self.relations):
+            self._by_unique_id = {relation.unique_id: index for index, relation in enumerate(self.relations)}
+            by_name: dict[tuple[str, str], list[int]] = defaultdict(list)
+            for index, relation in enumerate(self.relations):
+                by_name[(relation.schema_name.casefold(), relation.identifier.casefold())].append(index)
+            self._by_name = dict(by_name)
+            self._indexed_count = len(self.relations)
+        return self._by_unique_id, self._by_name
 
     def get_relation(self, unique_id: str) -> Optional[DbtRelation]:
-        if self._by_unique_id is None:
-            self._build_lookups()
-        return (self._by_unique_id or {}).get(unique_id)
+        index = self._lookups()[0].get(unique_id)
+        return self.relations[index] if index is not None else None
 
     def find_relation(self, schema: str, identifier: str, database: Optional[str] = None) -> Optional[DbtRelation]:
         """Find the relation dbt builds or reads at schema.identifier in the warehouse.
@@ -154,12 +158,9 @@ class DbtProject(BaseModel):
         than one database have the same schema and identifier, the one in the given database (the database of the
         connection) is chosen, and none is returned if that does not settle it.
         """
-        if self._by_name is None:
-            self._build_lookups()
+        positions = self._lookups()[1].get((schema.casefold(), identifier.casefold()), [])
         candidates = [
-            relation
-            for relation in (self._by_name or {}).get((schema.casefold(), identifier.casefold()), [])
-            if relation.matches_identifier(identifier)
+            self.relations[index] for index in positions if self.relations[index].matches_identifier(identifier)
         ]
         if len(candidates) > 1 and database:
             in_database = [
