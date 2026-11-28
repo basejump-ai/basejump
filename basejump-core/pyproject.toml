@@ -57,6 +57,8 @@ dependencies = [
     "sentence-transformers>=5.6.0,<6",
 
     # AI - Basejump LlamaIndex
+    # 0.12.35.post2 is the first release that records Bedrock token usage
+    "basejump-llama-index-core>=0.12.35.post2,<0.13",
     "basejump-llama-index-vector-stores-redis==0.5.1.post2",
     "basejump-llama-index-embeddings-azure-openai==0.3.2.post1",
     "basejump-llama-index-llms-azure-openai==0.3.2.post1",
