@@ -158,6 +158,7 @@ async def upload_table_names(
                 client_id=client_id,
                 table_name=table.full_table_name,
                 context=table.context_str,
+                primary_keys=table.primary_keys or None,
             )
             db.add(sql_table)
             table.tbl_uuid = sql_table.tbl_uuid
@@ -177,6 +178,9 @@ async def upload_table_names(
                 foreign_key_column_name=column.foreign_key_column_name,
                 foreign_key_table_name=column.foreign_key_table_name,
                 quoted=column.quoted,
+                # Only a metadata source such as dbt sets these when inspecting, so warehouse columns store NULL
+                primary_key=column.primary_key or None,
+                distinct_values=[str(value) for value in column.distinct_values] if column.distinct_values else None,
             )
             db.add(table_cols)
     await db.commit()

@@ -10,7 +10,9 @@ from sqlalchemy.sql.elements import quoted_name
 
 from basejump.core.common.config.logconfig import set_logging
 from basejump.core.database.connector import Connector
+from basejump.core.database.dbt.project import DbtProject
 from basejump.core.database.inspector import base
+from basejump.core.database.inspector.dbt import DbtInspector
 from basejump.core.models import enums, errors
 from basejump.core.models import schemas as sch
 
@@ -25,8 +27,19 @@ class TableManager:
         conn_params: sch.SQLDBSchema,
         schemas: Optional[list[sch.DBSchema]] = None,
         verbose: bool = False,
+        dbt_project: Optional[DbtProject] = None,
     ):
+        """
+        Parameters
+        ----------
+        dbt_project
+            When given, the tables are described with this dbt metadata, and the warehouse fills in what dbt
+            doesn't know (see DbtInspector). Queries still run on the warehouse.
+        """
         self.conn_params = conn_params
+        self.dbt_project = dbt_project
+        # Shared by the DbtInspector of every connection, so each schema's tables are listed once
+        self._dbt_table_names: dict[str, dict[str, str]] = {}
         self.db_type = conn_params.database_type
         self.schemas = schemas or conn_params.schemas
         self.include_default_schema = conn_params.include_default_schema
@@ -97,6 +110,21 @@ class TableManager:
 
     def dispose_engine(self):
         self.engine.dispose()
+
+    def get_inspector(self, conn) -> base.BaseInspector:
+        """The inspector that describes the tables: the warehouse's, overlaid with dbt metadata if there is any."""
+        inspector = self.client_db.get_inspector(conn=conn)
+        if self.dbt_project is None:
+            return inspector
+        rendered_schemas = [self.get_rendered_schema(schema=schema) for schema in self.schemas]
+        return DbtInspector(
+            warehouse_inspector=inspector,
+            project=self.dbt_project,
+            database_name=self.conn_params.database_name,
+            database_type=self.db_type,
+            schemas=rendered_schemas,
+            table_names_cache=self._dbt_table_names,
+        )
 
     def get_tables_names(self, inspector_callable: Callable, schema: sch.DBSchema) -> list[sch.SQLTable]:
         schema_nm_rendered = self.get_rendered_schema(schema=schema)
@@ -170,7 +198,7 @@ class TableManager:
     def get_table_info(self, table: sch.SQLTable) -> sch.SQLTable:
         try:
             with self.engine.connect() as conn:
-                inspector = self.client_db.get_inspector(conn=conn)
+                inspector = self.get_inspector(conn=conn)
                 table_info = self.get_single_table_info_wrapper(table=table, inspector=inspector)
         except Exception as e:
             logger.error("Error in get_table_info %s", str(e))
@@ -280,6 +308,15 @@ class TableManager:
                 table_comment = ""
             if table_comment and not table.description:
                 table.description = table_comment
+            # The table context is what gets stored and shown to the LLM, so a dbt description goes there unless
+            # the table already has a context
+            if (
+                table_comment
+                and not table.context_str
+                and isinstance(inspector, DbtInspector)
+                and inspector.get_relation(table_name=table.table_name, schema=table.table_schema_rendered)
+            ):
+                table.context_str = table_comment
         except NotImplementedError:
             logger.warning("Not implemented error for dialect not supporting comments")
             # get_table_comment raises NotImplementedError for a dialect that does not support comments.
@@ -308,9 +345,22 @@ class TableManager:
             columns[column["name"]] = sch.SQLTableColumn(
                 column_name=column["name"],
                 column_type=str(column["type"]),
-                description=str(column.get("comment")),
+                description=str(column["comment"]) if column.get("comment") else None,
                 quoted=(self.is_column_case_sensitive(column["name"]) or isinstance(column["name"], quoted_name)),
             )
+        for column_name, values in inspector.get_column_accepted_values(
+            table_name=table.table_name, schema=table.table_schema_rendered
+        ).items():
+            if column_name in columns:
+                columns[column_name].distinct_values = list(values)
+        primary_keys = inspector.get_pk_constraint(table_name=table.table_name, schema=table.table_schema_rendered)[
+            "constrained_columns"
+        ]
+        for column_name in primary_keys:
+            if column_name in columns:
+                columns[column_name].primary_key = True
+        if primary_keys and not table.primary_keys:
+            table.primary_keys = list(primary_keys)
         # TODO: Get the schema included in these definitions as well
         for foreign_key in inspector.get_foreign_keys(table_name=table.table_name, schema=table.table_schema_rendered):
             for column_name, foreign_key_col_nm in zip(

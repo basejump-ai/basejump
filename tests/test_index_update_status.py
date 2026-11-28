@@ -171,6 +171,7 @@ def index_db(fake_redis: FakeRedis) -> sch.IndexedTables:
         mock.patch.object(index, "LocalSession", FakeSession),
         mock.patch.object(index, "TableManager", mock.Mock(return_value=table_manager)),
         mock.patch.object(index.crud_table, "upload_table_names", mock.AsyncMock(return_value=tables)),
+        mock.patch.object(index.crud_dbt, "get_dbt_project", mock.AsyncMock(return_value=None)),
     ):
         return asyncio.run(
             index.index_db(

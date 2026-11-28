@@ -12,7 +12,12 @@ from llama_index.core.tools.types import AsyncBaseTool
 
 from basejump.core.common.config.logconfig import set_logging
 from basejump.core.database import auth
-from basejump.core.database.crud import crud_chat, crud_connection, crud_result
+from basejump.core.database.crud import (
+    crud_chat,
+    crud_connection,
+    crud_dbt,
+    crud_result,
+)
 from basejump.core.database.result import store
 from basejump.core.models import constants, enums, errors, models, prompts
 from basejump.core.models import schemas as sch
@@ -21,6 +26,7 @@ from basejump.core.service.agents.memory.semantic import SemanticMemory
 from basejump.core.service.agents.message import ChatMessageHandler
 from basejump.core.service.agents.setup import ChatAgentSetup
 from basejump.core.service.agents.tools import utils as tool_utils
+from basejump.core.service.agents.tools.dbt import DbtCodeTool
 from basejump.core.service.agents.tools.docs import DocsTool
 from basejump.core.service.agents.tools.sql import SQLTool
 from basejump.core.service.agents.tools.visualize import VisTool
@@ -113,6 +119,19 @@ will be ignored; using memory's chat history instead."""
             sql_tool_context = await tool_utils.get_sql_tool_context(service_context=self.service_context, conn=conn)
             self.sql_tool_contexts.append(sql_tool_context)
         await self.db.commit()  # NOTE: Closing transaction to avoid idle in transaction
+        # The databases whose metadata source is dbt, which also get the dbt code tool. These are looked up after
+        # the connections have been read and committed, since a rollback expires the connection objects
+        dbt_sourced_db_ids = set()
+        for db_id in sorted({sql_tool_context.db_id for sql_tool_context in self.sql_tool_contexts}):
+            try:
+                if await crud_dbt.is_dbt_sourced(db=self.db, db_id=db_id):
+                    dbt_sourced_db_ids.add(db_id)
+            except Exception as e:
+                # Chat works without the dbt code tool, so a failed lookup only leaves the tool out. The rollback
+                # closes the failed transaction, which the database would otherwise refuse further statements in
+                logger.error(f"Error checking whether the database with db_id {db_id} is dbt-sourced: {e}")
+                await self.db.rollback()
+        await self.db.commit()  # NOTE: Closing transaction to avoid idle in transaction
         for sql_tool_context in self.sql_tool_contexts:
             self._sql_tool = SQLTool(
                 llm=self.llm,
@@ -127,6 +146,14 @@ will be ignored; using memory's chat history instead."""
                 use_docs=self.use_docs_tool,
             )
             tools += await self._sql_tool.get_tools()
+            if sql_tool_context.db_id in dbt_sourced_db_ids:
+                dbt_code_tool = DbtCodeTool(
+                    db=self.db,
+                    sql_tool_context=sql_tool_context,
+                    prompt_metadata=self.prompt_metadata,
+                    chat_metadata=self.chat_metadata,
+                )
+                tools += await dbt_code_tool.get_tools()
 
         # Set up the docs tool for each database
         if self.use_docs_tool:

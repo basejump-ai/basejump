@@ -622,6 +622,56 @@ class TableUpload(Base):
     db_id: Mapped[int]
 
 
+class DbtProjectInfo(Base):
+    """Marks a database whose table metadata comes from a dbt project, and records the artifacts it came from.
+
+    A database without a row here takes its metadata from the database itself.
+    """
+
+    __tablename__ = "dbt_project"
+    __table_args__ = (
+        ForeignKeyConstraint(["client_id"], ["account.client.client_id"], ondelete="CASCADE"),
+        ForeignKeyConstraint(["db_id"], ["connect.database.db_id"], ondelete="CASCADE"),
+        {"schema": "connect"},
+    )
+    client_id: Mapped[int] = mapped_column(primary_key=True)
+    db_id: Mapped[int] = mapped_column(primary_key=True)
+    project_name: Mapped[Optional[str]]
+    dbt_version: Mapped[Optional[str]]
+    manifest_schema_version: Mapped[int]
+    adapter_type: Mapped[Optional[str]]
+    generated_at: Mapped[Optional[str]]
+    invocation_id: Mapped[Optional[str]]
+    has_catalog: Mapped[bool] = mapped_column(server_default=text("false"))
+    stats: Mapped[Optional[dict]]
+    timestamp: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class DbtRelationInfo(Base):
+    """A dbt model, seed, snapshot or source of a dbt-sourced database: its code and its metadata.
+
+    details holds the rest of basejump.core.database.dbt.project.DbtRelation as JSON.
+    """
+
+    __tablename__ = "dbt_relation"
+    __table_args__ = (
+        ForeignKeyConstraint(["client_id"], ["account.client.client_id"], ondelete="CASCADE"),
+        ForeignKeyConstraint(["db_id"], ["connect.database.db_id"], ondelete="CASCADE"),
+        {"schema": "connect"},
+    )
+    client_id: Mapped[int] = mapped_column(primary_key=True)
+    db_id: Mapped[int] = mapped_column(primary_key=True)
+    unique_id: Mapped[str] = mapped_column(primary_key=True)
+    resource_type: Mapped[str]
+    database_name: Mapped[Optional[str]]
+    schema_name: Mapped[str]
+    identifier: Mapped[str]
+    raw_code: Mapped[Optional[str]]
+    compiled_code: Mapped[Optional[str]]
+    details: Mapped[dict]
+    timestamp: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
 # =====================
 # Association Tables
 # =====================

@@ -50,6 +50,22 @@ class BaseInspector(ABC):
     def get_foreign_keys(self, table_name: str, schema: Optional[str] = None):
         pass
 
+    def get_pk_constraint(self, table_name: str, schema: Optional[str] = None) -> dict:
+        """The primary key columns, in the shape SQLAlchemy returns them.
+
+        Warehouse inspectors report none: Basejump doesn't read primary keys from the warehouse. A metadata source
+        such as dbt overrides this.
+        """
+        return {"constrained_columns": [], "name": None}
+
+    def get_column_accepted_values(self, table_name: str, schema: Optional[str] = None) -> dict[str, list[str]]:
+        """Map each column whose complete set of values is declared in metadata to those values.
+
+        Warehouses don't declare this, so warehouse inspectors return nothing. A metadata source such as dbt
+        overrides this, and the values it returns are stored as the columns' distinct values.
+        """
+        return {}
+
 
 class StandardInspector(BaseInspector):
     def __init__(self, conn: sa.Connection):
