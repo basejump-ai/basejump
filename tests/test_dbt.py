@@ -514,7 +514,13 @@ def test_not_null_unique_grain_ranges_and_snapshot_notes(tuva):
     assert person_id.notes == ["Never null.", "Unique."]
     assert person_id.primary_key
     eligibility = tuva.get_relation(ELIGIBILITY)
-    assert eligibility.notes[0].startswith("Each row is unique on the combination of person_id, member_id")
+    # One column of Tuva's unique combination test is a Jinja template, so the combination isn't known
+    assert not eligibility.notes
+    assert tuva.stats["skipped_unrendered_tests"] == 1
+    # dbt infers person_id as the primary key from that combination, which person_id is only a part of
+    assert eligibility.primary_key == []
+    assert not eligibility.get_column("person_id").primary_key
+    assert tuva.stats["skipped_inferred_primary_keys"] == 1
     assert (
         "Values are between '1900-01-02' and '2050-01-02'"
         in eligibility.get_column("birth_date").basejump_description()
@@ -528,6 +534,370 @@ def test_where_tests_are_qualified():
     test = generic_test("not_null", claims["unique_id"], "npi", where="claim_type = 'professional'")
     relation = read_dbt_project(manifest(nodes=[claims, test])).get_relation(claims["unique_id"])
     assert relation.get_column("npi").notes == ["Never null where claim_type = 'professional'."]
+
+
+def relationships_test(child, column, parent, severity="ERROR", **kwargs):
+    kwargs.setdefault("depends_on", [parent["unique_id"], child["unique_id"]])
+    return generic_test(
+        "relationships", child["unique_id"], column, severity, to=f"ref('{parent['name']}')", field="id", **kwargs
+    )
+
+
+def test_inferred_primary_key_is_kept_only_when_an_enforced_unique_test_covers_it():
+    """dbt infers primary_key from any unique test, so it is checked against the tests that are enforced."""
+    names = ["kept", "quoted", "warned", "filtered", "disabled", "subset", "combination", "untested", "constrained"]
+    nodes = {name: model(name, columns=["id", "line", "day"], primary_key=["id"]) for name in names}
+    nodes["quoted"]["primary_key"] = ['"ID"']
+    nodes["combination"]["primary_key"] = ["id", "LINE"]
+    nodes["constrained"]["constraints"] = [{"type": "primary_key", "columns": ["id", "day"]}]
+    uid = {name: node["unique_id"] for name, node in nodes.items()}
+    tests = [
+        generic_test("unique", uid["kept"], "id"),
+        generic_test("expect_column_values_to_be_unique", uid["quoted"], "id"),
+        generic_test("unique", uid["warned"], "id", severity="warn"),
+        generic_test("unique", uid["filtered"], "id", where="day > '2020-01-01'"),
+        generic_test("unique", uid["disabled"], "id", enabled=False),
+        generic_test("unique_combination_of_columns", uid["subset"], combination_of_columns=["id", "line"]),
+        generic_test("unique_combination_of_columns", uid["combination"], combination_of_columns=["line", "id"]),
+    ]
+    project = read_dbt_project(manifest(nodes=[*nodes.values(), *tests]), include_disabled_tests=True)
+    primary_keys = {name: project.get_relation(uid[name]).primary_key for name in names}
+    assert primary_keys == {
+        "kept": ["id"],
+        "quoted": ["ID"],
+        "warned": [],
+        "filtered": [],
+        "disabled": [],
+        "subset": [],
+        "combination": ["id", "LINE"],
+        "untested": [],
+        "constrained": ["id", "day"],
+    }
+    assert project.get_relation(uid["quoted"]).get_column("id").primary_key
+    assert not project.get_relation(uid["subset"]).get_column("id").primary_key
+    assert project.stats["skipped_inferred_primary_keys"] == 5
+    assert project.stats["mapped_primary_key_constraints"] == 1
+
+
+def test_tests_with_unrendered_jinja_arguments_are_skipped():
+    """dbt keeps test arguments as written, so a value, bound or column can still be a Jinja template."""
+    orders = model("orders", columns=["status", "kind", "tier", "amount", "id"], primary_key=["{{ var('key') }}"])
+    keyed = model("keyed", columns=["id"], constraints=[{"type": "primary_key", "columns": ["{{ var('key') }}"]}])
+    uid = orders["unique_id"]
+    tests = [
+        generic_test("accepted_values", uid, "status", values=["open", "{{ var('closed_status') }}"]),
+        generic_test("accepted_values", uid, "kind", severity="warn", values=["{% if x %}a{% endif %}", "b"]),
+        generic_test("expect_column_values_to_be_in_set", uid, "tier", value_set=["{{ var('tier') }}"]),
+        generic_test("accepted_range", uid, "amount", min_value="{{ var('min_amount') }}", max_value=100),
+        generic_test("accepted_range", uid, "amount", min_value=0, max_value="{{ var('max_amount') }}"),
+        generic_test("unique_combination_of_columns", uid, combination_of_columns=["id", "{{ var('key') }}"]),
+        generic_test("unique_combination_of_columns", uid, combination_of_columns="{{ var('keys') }}"),
+        generic_test("unique", uid, "{{ var('key') }}"),
+    ]
+    project = read_dbt_project(manifest(nodes=[orders, keyed, *tests]))
+    relation = project.get_relation(uid)
+    assert [column.name for column in relation.columns] == ["status", "kind", "tier", "amount", "id"]
+    assert all(column.accepted_values is None and not column.notes for column in relation.columns)
+    assert relation.notes == []
+    assert project.stats["skipped_unrendered_tests"] == 7
+    # A template never becomes a primary key column, whether dbt inferred the key or a constraint names it
+    assert relation.primary_key == [] and project.get_relation(keyed["unique_id"]).primary_key == []
+    assert project.stats["skipped_inferred_primary_keys"] == 1
+    assert project.stats["skipped_unrendered_constraints"] == 1
+    assert normalize_accepted_values(["a", "{{ var('b') }}"]) is None
+
+
+def test_a_column_keeps_one_foreign_key_chosen_by_precedence():
+    a, b, c = model("a", columns=["id"]), model("b", columns=["id"]), model("c", columns=["id"])
+    child = model(
+        "child",
+        columns=["x", "y", "z", "w"],
+        constraints=[
+            {"type": "foreign_key", "columns": ["X"], "to": "ref('c')", "to_columns": ["id"]},
+            {"type": "foreign_key", "columns": ["w"], "to": "ref('a')", "to_columns": ["id"]},
+            {"type": "foreign_key", "columns": ["w"], "to": "ref('b')", "to_columns": ["id"]},
+        ],
+    )
+    tests = [
+        # A constraint is preferred to a test, even an enforced one that is read first
+        relationships_test(child, "x", a),
+        # An enforced test is preferred to one that only warns or covers some rows, and its duplicate counts too
+        relationships_test(child, "y", a, severity="warn"),
+        relationships_test(child, "y", c, where="y > 0"),
+        relationships_test(child, "y", b),
+        relationships_test(child, "y", b),
+        # Among equals the first is kept
+        relationships_test(child, "z", a),
+        relationships_test(child, "z", b),
+    ]
+    project = read_dbt_project(manifest(nodes=[a, b, c, child, *tests]))
+    foreign_keys = project.get_relation(child["unique_id"]).foreign_keys
+    assert [(fk.column, fk.to_unique_id, fk.origin) for fk in foreign_keys] == [
+        ("X", c["unique_id"], "constraint"),
+        ("y", b["unique_id"], "relationships test"),
+        ("z", a["unique_id"], "relationships test"),
+        ("w", a["unique_id"], "constraint"),
+    ]
+    assert project.stats["mapped_relationships_tests"] == 3
+    assert project.stats["mapped_foreign_key_constraints"] == 2
+    assert project.stats["skipped_extra_foreign_keys"] == 5
+
+
+def test_a_relationships_test_and_a_constraint_that_agree_are_both_mapped():
+    parent = model("parent", columns=["id"])
+    child = model(
+        "child",
+        columns=["parent_id"],
+        constraints=[{"type": "foreign_key", "columns": ["parent_id"], "to": "ref('parent')", "to_columns": ["ID"]}],
+    )
+    test = relationships_test(child, "parent_id", parent, severity="warn")
+    project = read_dbt_project(manifest(nodes=[parent, child, test]))
+    foreign_keys = project.get_relation(child["unique_id"]).foreign_keys
+    assert [(fk.column, fk.to_column, fk.origin) for fk in foreign_keys] == [("parent_id", "ID", "constraint")]
+    assert project.stats["mapped_relationships_tests"] == 1
+    assert project.stats["mapped_foreign_key_constraints"] == 1
+    assert "skipped_extra_foreign_keys" not in project.stats
+
+
+def test_disabled_tests_take_their_tables_from_their_arguments_not_their_dependencies():
+    """dbt leaves depends_on empty or incomplete for a disabled test."""
+    customers = model("customers", columns=["id"])
+    orders = model("orders", columns=["id", "customer_id", "parent_id", "store_id"])
+    uid = orders["unique_id"]
+    in_nodes = [
+        generic_test(
+            "relationships", uid, "customer_id", enabled=False, depends_on=[], to="ref('customers')", field="id"
+        ),
+        # Its target is not a relation, which doesn't make it a reference from orders to itself
+        generic_test("relationships", uid, "parent_id", enabled=False, depends_on=[], to="ref('missing')", field="id"),
+        # The one dependency dbt recorded is the tested model, not the target
+        generic_test("relationships", uid, "store_id", enabled=False, to="ref('missing')", field="id"),
+    ]
+    # In the disabled section, without attached_node: the only dependency is the model the test refers to
+    detached = generic_test(
+        "relationships",
+        uid,
+        "id",
+        depends_on=[customers["unique_id"]],
+        model="{{ get_where_subquery(ref('orders')) }}",
+        to="ref('customers')",
+        field="id",
+    )
+    detached["attached_node"] = None
+    unresolved = generic_test("not_null", uid, "id", depends_on=[customers["unique_id"]], model="{{ var('model') }}")
+    unresolved["attached_node"] = None
+    content = manifest(
+        nodes=[customers, orders, *in_nodes],
+        disabled={detached["unique_id"]: [detached], unresolved["unique_id"]: [unresolved]},
+    )
+    project = read_dbt_project(content)
+    assert project.get_relation(uid).foreign_keys == []
+    assert project.stats["skipped_disabled_tests"] == 4
+    assert project.stats["skipped_tests_without_a_table"] == 1
+    with_disabled = read_dbt_project(content, include_disabled_tests=True)
+    foreign_keys = with_disabled.get_relation(uid).foreign_keys
+    assert [(fk.column, fk.to_unique_id, fk.to_column) for fk in foreign_keys] == [
+        ("customer_id", customers["unique_id"], "id"),
+        ("id", customers["unique_id"], "id"),
+    ]
+    assert with_disabled.get_relation(customers["unique_id"]).foreign_keys == []
+    assert with_disabled.stats["mapped_relationships_tests"] == 2
+    assert with_disabled.stats["skipped_relationships_tests_without_a_table"] == 2
+    assert with_disabled.stats["skipped_tests_without_a_table"] == 1
+
+
+def test_an_enabled_relationships_test_is_to_itself_only_when_its_to_argument_agrees():
+    teams = model("teams", columns=["id"])
+    employees = model("employees", columns=["id", "manager_id", "team_id", "mentor_id"])
+    uid = employees["unique_id"]
+    tests = [
+        generic_test("relationships", uid, "manager_id", to="ref('employees')", field="id"),
+        # The to argument is not a ref that can be resolved, so the dependencies decide
+        generic_test("relationships", uid, "mentor_id", to="{{ var('employees_model') }}", field="id"),
+        # The test depends only on employees but names teams
+        generic_test("relationships", uid, "team_id", to="ref('teams')", field="id"),
+    ]
+    project = read_dbt_project(manifest(nodes=[teams, employees, *tests]))
+    foreign_keys = project.get_relation(uid).foreign_keys
+    assert [(fk.column, fk.to_unique_id) for fk in foreign_keys] == [("manager_id", uid), ("mentor_id", uid)]
+    assert project.stats["skipped_relationships_tests_without_a_table"] == 1
+
+
+def test_tests_on_sql_expressions_do_not_add_columns():
+    orders = model("orders", columns=["customer_id"])
+    uid = orders["unique_id"]
+    tests = [
+        generic_test("unique", uid, "(customer_id || '-' || order_date)"),
+        generic_test("not_null", uid, "lower(customer_id)"),
+        generic_test("not_null", uid, "'a' || customer_id || 'b'"),
+        # Names of columns that are not documented
+        generic_test("not_null", uid, "order_date"),
+        generic_test("not_null", uid, '"Shipped At"'),
+        generic_test("not_null", uid, "COST$"),
+        generic_test("unique", uid, '"CUSTOMER_ID"'),
+    ]
+    project = read_dbt_project(manifest(nodes=[orders, *tests]))
+    relation = project.get_relation(uid)
+    assert [column.name for column in relation.columns] == ["customer_id", "order_date", "Shipped At", "COST$"]
+    assert relation.get_column("customer_id").notes == ["Unique."]
+    assert relation.get_column("Shipped At").notes == ["Never null."]
+    assert project.stats["skipped_tests_on_expressions"] == 3
+
+
+def catalog_json(nodes=None, sources=None) -> dict:
+    return {
+        "metadata": {"dbt_schema_version": "https://schemas.getdbt.com/dbt/catalog/v1.json"},
+        "nodes": nodes or {},
+        "sources": sources or {},
+    }
+
+
+def catalog_table(unique_id, columns) -> dict:
+    return {"unique_id": unique_id, "columns": columns}
+
+
+def test_catalog_of_another_project_is_rejected(shop):
+    orders, customers = model("orders", columns=["id"]), model("customers", columns=["id"])
+    content = manifest(nodes=[orders, customers])
+    other = catalog_json(nodes={"model.other.orders": catalog_table("model.other.orders", {})})
+    with pytest.raises(errors.DbtArtifactError, match="doesn't belong to this manifest"):
+        read_dbt_project(content, other)
+    # A catalog with no entries, as dbt docs generate --empty-catalog writes, loads and adds nothing
+    without_entries = read_dbt_project(content, catalog_json())
+    assert without_entries.has_catalog and without_entries.stats["catalog_relations_matched"] == 0
+    # An ID listed as a source in the catalog is not the model of that ID
+    as_source = catalog_json(sources={orders["unique_id"]: catalog_table(orders["unique_id"], {})})
+    with pytest.raises(errors.DbtArtifactError, match="doesn't belong to this manifest"):
+        read_dbt_project(content, as_source)
+    columns = {"ID": {"name": "ID", "type": "NUMBER", "index": 1}}
+    partial = catalog_json(nodes={orders["unique_id"]: catalog_table(orders["unique_id"], columns)})
+    project = read_dbt_project(content, partial)
+    assert project.has_catalog and project.stats["catalog_relations_matched"] == 1
+    assert project.get_relation(orders["unique_id"]).get_column("id").data_type == "NUMBER"
+    # A manifest without relations has nothing for a catalog to match
+    empty = read_dbt_project(manifest(), other)
+    assert empty.relations == [] and empty.stats["catalog_relations_matched"] == 0
+    assert shop.stats["catalog_relations_matched"] == len(shop.relations) == 6
+    assert "catalog_relations_matched" not in read_dbt_project(content).stats
+
+
+def malformed_manifest(change) -> dict:
+    """A manifest with one model and one source, changed by change(manifest, model, source)."""
+    orders = model("orders", columns=["id"])
+    accounts = {
+        "unique_id": "source.proj.crm.accounts",
+        "resource_type": "source",
+        "source_name": "crm",
+        "name": "accounts",
+        "schema": "RAW",
+        "columns": {},
+    }
+    content = manifest(nodes=[orders], sources=[accounts])
+    change(content, orders, accounts)
+    return content
+
+
+def attached_test(node, test_metadata) -> dict:
+    """A nodes entry for a generic test on node with the given test_metadata."""
+    return {
+        "test.proj.t": {
+            "unique_id": "test.proj.t",
+            "resource_type": "test",
+            "attached_node": node["unique_id"],
+            "test_metadata": test_metadata,
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda content, node, source: content["nodes"].update({"model.proj.x": None}),
+        lambda content, node, source: content["nodes"].update({"model.proj.x": [node]}),
+        lambda content, node, source: node.pop("unique_id"),
+        lambda content, node, source: node.update(unique_id=5),
+        lambda content, node, source: content.update(sources=[source]),
+        lambda content, node, source: content["sources"].update({"source.proj.crm.x": "x"}),
+        lambda content, node, source: source.pop("unique_id"),
+        lambda content, node, source: content.update(disabled=[]),
+        lambda content, node, source: content.update(disabled={"model.proj.x": None}),
+        lambda content, node, source: content.update(disabled={"model.proj.x": [None]}),
+        lambda content, node, source: content.update(disabled={"model.proj.x": node}),
+        lambda content, node, source: content["metadata"].update(quoting="x"),
+        lambda content, node, source: node.update(columns={"id": None}),
+        lambda content, node, source: node.update(columns=["id"]),
+        lambda content, node, source: node.update(columns={"id": {"name": "id", "description": 5}}),
+        lambda content, node, source: node.update(columns={"id": {"name": "id", "meta": "x"}}),
+        lambda content, node, source: node.update(columns={"id": {"name": "id", "constraints": [None]}}),
+        lambda content, node, source: node.update(constraints=[None]),
+        lambda content, node, source: node.update(constraints="primary_key"),
+        lambda content, node, source: node.update(config="x"),
+        lambda content, node, source: node.update(depends_on="x"),
+        lambda content, node, source: node.update(depends_on={"nodes": [["model.proj.x"]]}),
+        lambda content, node, source: node.update(database=5),
+        lambda content, node, source: node.update(description=5),
+        lambda content, node, source: node.update(raw_code=5),
+        lambda content, node, source: node.update(meta="x"),
+        lambda content, node, source: node.update(tags=5),
+        lambda content, node, source: source.update(config="x"),
+        lambda content, node, source: content["nodes"].update(attached_test(node, "x")),
+        lambda content, node, source: content["nodes"].update(attached_test(node, {"name": "unique", "kwargs": "x"})),
+    ],
+)
+def test_malformed_manifests_raise_a_dbt_artifact_error(change):
+    content = malformed_manifest(change)
+    with pytest.raises(errors.DbtArtifactError, match="malformed"):
+        read_dbt_project(content)
+    with pytest.raises(errors.DbtArtifactError, match="malformed"):
+        read_dbt_project(json.dumps(content).encode(), include_disabled_tests=True)
+
+
+@pytest.mark.parametrize(
+    "source, message",
+    [
+        (b"[" * 200000, "isn't valid JSON"),
+        (b'{"a": ' * 200000, "isn't valid JSON"),
+        ("manifest\x00.json", "Couldn't read"),
+        (None, "must be given as a path, bytes or parsed JSON, not NoneType"),
+        (5, "must be given as a path, bytes or parsed JSON, not int"),
+        ([manifest()], "must be given as a path, bytes or parsed JSON, not list"),
+    ],
+)
+def test_sources_that_cannot_be_loaded_raise_a_dbt_artifact_error(source, message):
+    with pytest.raises(errors.DbtArtifactError, match=message):
+        read_dbt_project(source)
+    if source is not None:
+        with pytest.raises(errors.DbtArtifactError, match=message):
+            read_dbt_project(manifest(), catalog=source)
+
+
+def test_malformed_catalogs_raise_a_dbt_artifact_error():
+    orders = model("orders", columns=["id"])
+    uid = orders["unique_id"]
+    content = manifest(nodes=[orders])
+    mixed_indexes = {"A": {"name": "A", "index": "1"}, "B": {"name": "B", "index": 2}}
+    for catalog in (
+        catalog_json(nodes={uid: catalog_table(uid, mixed_indexes)}),
+        catalog_json(nodes={uid: catalog_table(uid, {"A": "x"})}),
+        catalog_json(nodes={uid: None}),
+        {**catalog_json(), "nodes": [uid]},
+        {**catalog_json(), "sources": "x"},
+    ):
+        with pytest.raises(errors.DbtArtifactError, match="malformed"):
+            read_dbt_project(content, catalog)
+
+
+def test_null_in_place_of_an_object_or_a_list_still_loads():
+    orders = model("orders", columns=["id"])
+    orders.update(columns=None, depends_on=None, config=None, description=None, tags=None, meta=None, constraints=None)
+    test = generic_test("not_null", orders["unique_id"], "id")
+    test.update(config=None, depends_on=None)
+    content = manifest(nodes=[orders, test])
+    content.update(sources=None, disabled=None)
+    content["metadata"]["quoting"] = None
+    relation = read_dbt_project(content).get_relation(orders["unique_id"])
+    assert relation.description is None and relation.tags == [] and relation.meta == {}
+    assert [(column.name, column.notes) for column in relation.columns] == [("id", ["Never null."])]
 
 
 def test_code_and_details_are_kept_for_the_code_tool(tuva):
@@ -649,7 +1019,10 @@ def test_inspector_foreign_keys_refer_to_warehouse_tables(tuva):
 
 def test_inspector_primary_keys_and_accepted_values_use_warehouse_names():
     orders = model("ORDERS", columns=["ORDER_ID", "STATUS"])
-    tests = [generic_test("accepted_values", orders["unique_id"], "STATUS", values=["open", "closed"])]
+    tests = [
+        generic_test("accepted_values", orders["unique_id"], "STATUS", values=["open", "closed"]),
+        generic_test("unique", orders["unique_id"], "ORDER_ID"),
+    ]
     orders["primary_key"] = ["ORDER_ID"]
     project = read_dbt_project(manifest(nodes=[orders, *tests]))
     warehouse = FakeWarehouseInspector(tables={("analytics", "orders"): [("order_id", "NUMBER"), ("status", "TEXT")]})
@@ -702,8 +1075,9 @@ def test_table_manager_maps_dbt_metadata_onto_basejump_tables(tuva):
         "{{ layer }}.race",
         "description",
     )
-    assert columns["person_id"].primary_key
-    assert eligibility.primary_keys == ["person_id"]
+    # No enforced unique test backs the primary key dbt infers for eligibility, so it has none
+    assert not columns["person_id"].primary_key
+    assert not eligibility.primary_keys
     assert columns["loaded_by_etl"].description is None
     hiv = inspect_table(manager, TUVA_SCHEMAS[2], "_int_cms_chronic_condition_hiv_aids")
     condition = next(column for column in hiv.columns if column.column_name == "condition")
@@ -853,10 +1227,11 @@ def test_applying_a_new_project_updates_stored_tables_and_keeps_edits(tuva):
         changed = asyncio.run(crud_dbt.apply_dbt_project_to_tables(db=db, db_id=1, project=tuva, schemas=TUVA_SCHEMAS))
     assert {table.table_name for table in changed} == {eligibility.table_name, race.table_name, hiv.table_name}
     assert eligibility.context == tuva.get_relation(ELIGIBILITY).basejump_description()
-    assert eligibility.primary_keys == ["person_id"]
+    # No enforced unique test backs the primary key dbt infers for eligibility, so it has none
+    assert not eligibility.primary_keys
     columns = {column.column_name: column for column in eligibility.columns}
     assert columns["gender"].description == "Edited in Basejump"  # Kept
-    assert columns["person_id"].description and columns["person_id"].primary_key
+    assert columns["person_id"].description and not columns["person_id"].primary_key
     assert (columns["race"].foreign_key_table_name, columns["race"].foreign_key_column_name) == (
         "{{ layer }}.race",
         "description",
@@ -909,22 +1284,27 @@ def test_migration_only_adds_new_tables_and_client_views():
     assert "CREATE TABLE IF NOT EXISTS connect.dbt_project" in sql
     assert "CREATE TABLE IF NOT EXISTS connect.dbt_relation" in sql
     assert "ALTER TABLE" not in sql and "DROP" not in sql
-    # Views for the clients that exist, found when the migration runs
-    assert "schema_name ~ '^connect[0-9]+$'" in sql
+    # Views for the clients that exist, found when the migration runs. The clients come from account.client and
+    # not from the schema names, so connect0 and schemas that belong to no client get no views
+    assert "FROM account.client" in sql
+    assert "WHERE client_id > 0" in sql
+    assert "EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'connect' || client_id::text)" in sql
+    assert "schema_name ~" not in sql
     for table in ("dbt_project", "dbt_relation"):
         assert (
-            f"'CREATE OR REPLACE VIEW ' || quote_ident(client_schema) || '.{table} WITH (security_invoker=TRUE) AS "
-            f"SELECT * FROM connect.{table} WHERE client_id = ' || substring(client_schema from 8)::int;"
+            f"'CREATE OR REPLACE VIEW ' || quote_ident(client.client_schema) || '.{table} "
+            f"WITH (security_invoker=TRUE) AS SELECT * FROM connect.{table} WHERE client_id = ' || client.client_id;"
         ) in sql
     assert "%" not in sql
 
 
 def test_migration_downgrade_drops_views_before_tables():
     sql = migration_sql("downgrade")
-    assert sql.index("DROP VIEW IF EXISTS ' || quote_ident(client_schema) || '.dbt_relation") < sql.index(
-        "DROP TABLE connect.dbt_relation"
+    assert sql.index("DROP VIEW IF EXISTS ' || quote_ident(client.client_schema) || '.dbt_relation") < sql.index(
+        "DROP TABLE IF EXISTS connect.dbt_relation"
     )
-    assert "DROP TABLE connect.dbt_project" in sql
+    assert "DROP TABLE IF EXISTS connect.dbt_project" in sql
+    assert "FROM account.client" in sql
 
 
 @pytest.mark.parametrize("model_class", [models.DbtProjectInfo, models.DbtRelationInfo])
@@ -947,12 +1327,24 @@ def test_migration_matches_the_models(model_class):
 # The dbt code tool
 
 
-def tool_context(conn_id=3, db_id=7, schemas=None, table_filter_string=None):
+def tool_context(
+    conn_id=3,
+    db_id=7,
+    schemas=None,
+    table_filter_string=None,
+    database_name="tuva",
+    database_type=None,
+    data_source_desc="",
+):
     return SimpleNamespace(
         conn_id=conn_id,
         db_id=db_id,
         client_conn_params=SimpleNamespace(
-            schemas=schemas or [], table_filter_string=table_filter_string, database_name="tuva"
+            schemas=schemas or [],
+            table_filter_string=table_filter_string,
+            database_name=database_name,
+            database_type=database_type,
+            data_source_desc=data_source_desc,
         ),
         service_context=SimpleNamespace(redis_client_async=mock.Mock()),
     )
@@ -972,13 +1364,20 @@ class FakeHandler:
         pass
 
 
-def run_tool(project: DbtProject, permitted: list[str], table_name: str, **context_kwargs) -> tuple[str, dict]:
-    """Run the dbt code tool with the connection permitted to the given tables. Returns the output and the calls."""
+def run_tool(
+    project: DbtProject, permitted: list[str], table_name: str, lookup_error=None, **context_kwargs
+) -> tuple[str, dict]:
+    """Run the dbt code tool with the connection permitted to the given tables. Returns the output and the calls.
+
+    With lookup_error, reading the relations from the application database raises it.
+    """
     relations = {relation.unique_id: relation for relation in project.relations}
     calls: dict = {"by_name": 0}
 
     async def by_name(db, db_id, schema_name, identifier):
         calls["by_name"] += 1
+        if lookup_error is not None:
+            raise lookup_error
         return [
             relation
             for relation in relations.values()
@@ -995,19 +1394,42 @@ def run_tool(project: DbtProject, permitted: list[str], table_name: str, **conte
 
     db = mock.MagicMock()
     db.commit = mock.AsyncMock()
+    db.rollback = mock.AsyncMock()
     tool = DbtCodeTool(
         db=db, sql_tool_context=tool_context(**context_kwargs), prompt_metadata=mock.Mock(), chat_metadata=mock.Mock()
     )
     conn_tables = [SimpleNamespace(table_name=name, ignore=False) for name in permitted]
+    render_jinja = mock.AsyncMock(side_effect=TableManager.arender_query_jinja)
     with (
         mock.patch.object(dbt_tool_module, "ChatMessageHandler", FakeHandler),
         mock.patch.object(dbt_tool_module.crud_table, "get_conn_tables", mock.AsyncMock(return_value=conn_tables)),
         mock.patch.object(dbt_tool_module.crud_dbt, "get_dbt_relations_by_name", by_name),
         mock.patch.object(dbt_tool_module.crud_dbt, "get_dbt_relations", by_ids),
+        mock.patch.object(dbt_tool_module.TableManager, "arender_query_jinja", render_jinja),
     ):
         output = asyncio.run(tool.get_dbt_code(table_name=table_name))
-    db.commit.assert_awaited()
+    calls["commits"], calls["rollbacks"] = db.commit.await_count, db.rollback.await_count
+    calls["jinja_renders"] = render_jinja.await_count
+    # The transaction is always closed, so the connection isn't left idle in transaction
+    assert calls["commits"] + calls["rollbacks"] == 1
     return output, calls
+
+
+def tool_relation(name, resource_type="model", schema="s", database="tuva", **fields):
+    """A dbt relation as the tool reads it from storage."""
+    fields.setdefault("identifier", name)
+    return dbt_tool_module.DbtRelation(
+        unique_id=f"{resource_type}.proj.{schema}.{fields['identifier']}",
+        resource_type=resource_type,
+        name=name,
+        database=database,
+        schema_name=schema,
+        **fields,
+    )
+
+
+def tool_project(*relations) -> DbtProject:
+    return DbtProject(manifest_schema_version=12, relations=list(relations))
 
 
 def test_tool_metadata():
@@ -1018,6 +1440,22 @@ def test_tool_metadata():
     assert function_tool.metadata.name == constants.get_dbt_code_tool_nm(conn_id=3) == "get_dbt_code_3"
     description = function_tool.metadata.description
     assert "how a column is derived" in description and "Don't use it to find tables" in description
+    assert "The code can name tables that you can't query: only query the tables in the table information." in (
+        description
+    )
+    assert "description of the SQL database connection" not in description
+    # The connection's description tells the tools of several dbt-sourced connections apart
+    tool = DbtCodeTool(
+        db=mock.Mock(),
+        sql_tool_context=tool_context(conn_id=4, data_source_desc="Claims warehouse"),
+        prompt_metadata=mock.Mock(),
+        chat_metadata=mock.Mock(),
+    )
+    (function_tool,) = asyncio.run(tool.get_tools())
+    assert function_tool.metadata.name == "get_dbt_code_4"
+    assert function_tool.metadata.description == (
+        description + " Here is a description of the SQL database connection: Claims warehouse"
+    )
 
 
 def test_tool_returns_the_code_file_materialization_and_upstreams(tuva):
@@ -1075,11 +1513,59 @@ def test_tool_refuses_tables_the_connection_cannot_query(tuva):
 
 def test_tool_renders_jinja_schemas_and_asks_to_qualify_ambiguous_names(tuva):
     schemas = [sch.DBSchema(schema_nm="{{ layer }}", jinja_values={"layer": "terminology"})]
-    output, _ = run_tool(tuva, permitted=["{{ layer }}.race"], table_name="terminology.race", schemas=schemas)
+    output, calls = run_tool(
+        tuva, permitted=["{{ layer }}.race", "input_layer.eligibility"], table_name="terminology.race", schemas=schemas
+    )
     assert output.startswith("dbt seed for table terminology.race")
     assert "This is a dbt seed" in output and "```" not in output
+    assert calls["jinja_renders"] == 1  # Only the name that has Jinja is rendered
     output, _ = run_tool(tuva, permitted=["a.orders", "b.orders"], table_name="orders")
     assert output == "More than one table is named orders. Call get_dbt_code_3 again with one of: a.orders, b.orders"
+
+
+def test_tool_prefers_the_table_spelled_the_same_way_when_names_differ_only_by_case():
+    project = tool_project(
+        tool_relation("Orders", resource_type="source", identifier_quoted=True),
+        tool_relation("orders", raw_code="select 1 as model_code"),
+    )
+    both = ["s.Orders", "s.orders"]
+    output, _ = run_tool(project, permitted=both, table_name="s.Orders")
+    assert output.startswith("dbt source for table s.Orders: Orders")
+    output, _ = run_tool(project, permitted=both, table_name="s.orders")
+    assert output.startswith("dbt model for table s.orders: orders") and "select 1 as model_code" in output
+    output, _ = run_tool(project, permitted=both, table_name="orders")
+    assert output.startswith("dbt model for table s.orders: orders")
+    # No table is spelled this way and two match ignoring case, so the LLM is asked to pick
+    output, calls = run_tool(project, permitted=both, table_name="S.ORDERS")
+    assert output == "More than one table is named S.ORDERS. Call get_dbt_code_3 again with one of: s.Orders, s.orders"
+    assert calls["by_name"] == 0
+    output, _ = run_tool(project, permitted=both, table_name="ORDERS")
+    assert output == "More than one table is named ORDERS. Call get_dbt_code_3 again with one of: s.Orders, s.orders"
+    # A single table that matches ignoring case is still found
+    output, _ = run_tool(project, permitted=["s.orders"], table_name="S.ORDERS")
+    assert output.startswith("dbt model for table s.orders: orders")
+    # Only the quoted source is permitted: its name returns the source, not the model that differs by case
+    output, _ = run_tool(project, permitted=["s.Orders"], table_name="s.Orders")
+    assert output.startswith("dbt source for table s.Orders: Orders") and "model_code" not in output
+
+
+def test_tool_ignores_relations_dbt_builds_in_another_database():
+    snowflake = {"database_name": "tuva", "database_type": enums.DatabaseType.SNOWFLAKE}
+    elsewhere = tool_project(tool_relation("payments", schema="stripe", database="ANALYTICS", raw_code="select 1"))
+    output, calls = run_tool(elsewhere, permitted=["stripe.payments"], table_name="stripe.payments", **snowflake)
+    assert output == "dbt doesn't build or describe the table stripe.payments, so there is no dbt code for it."
+    assert calls["by_name"] == 1
+    # A source in another database with the name of the model built from it is not a table to step into
+    raw = tool_relation("payments", resource_type="source", schema="stripe", database="RAW")
+    built = tool_relation(
+        "payments", schema="stripe", database="TUVA", raw_code="select * from src", depends_on=[raw.unique_id]
+    )
+    output, _ = run_tool(
+        tool_project(raw, built), permitted=["stripe.payments"], table_name="stripe.payments", **snowflake
+    )
+    assert output.startswith("dbt model for table stripe.payments: payments")
+    assert "to step upstream" not in output and "- stripe.payments" not in output
+    assert "1 other upstream relation(s) are not tables you can query" in output
 
 
 def test_tool_says_when_dbt_does_not_describe_a_table(tuva):
@@ -1088,24 +1574,103 @@ def test_tool_says_when_dbt_does_not_describe_a_table(tuva):
     assert calls["by_name"] == 1
 
 
-def test_tool_truncates_long_code(tuva):
-    project = tuva.model_copy(deep=True)
-    project.get_relation(ELIGIBILITY).raw_code = "select 1\n" * 2000
-    project.get_relation(ELIGIBILITY).compiled_code = None
-    output, _ = run_tool(
-        project, permitted=["input_layer.input_layer__eligibility"], table_name="input_layer__eligibility"
+def test_tool_shows_long_code_whole_and_never_in_part():
+    assert MAX_CODE_CHARS == 200_000
+    last_line = "select * from deduplicated where row_number = 1"
+    long_code = "select 1 as filler\n" * 3200 + last_line
+    assert len(long_code) > 60_000
+    output, _ = run_tool(tool_project(tool_relation("t", raw_code=long_code)), ["s.t"], "s.t")
+    assert f"```sql\n{long_code}\n```" in output and output.endswith(f"{last_line}\n```")
+    # A block of exactly the limit is shown, and one character more is not
+    at_limit = "a" * MAX_CODE_CHARS
+    output, _ = run_tool(tool_project(tool_relation("t", compiled_code=at_limit, raw_code="select 2")), ["s.t"], "s.t")
+    assert f"```sql\n{at_limit}\n```" in output and "is not shown" not in output
+    over_limit = "b" * (MAX_CODE_CHARS + 1)
+    too_long_compiled = (
+        "The compiled SQL is 200,001 characters long, which is over the 200,000 character limit, so it is not shown."
     )
-    assert f"-- [truncated: showing the first {MAX_CODE_CHARS} of 18000 characters]" in output
-    assert len(output) < MAX_CODE_CHARS + 2000
+    too_long_written = (
+        "The dbt code as written is 200,001 characters long, which is over the 200,000 character limit, so it is "
+        "not shown."
+    )
+    output, _ = run_tool(
+        tool_project(tool_relation("t", compiled_code=over_limit, raw_code="select 2")), ["s.t"], "s.t"
+    )
+    assert too_long_compiled in output and "bbb" not in output and "Compiled SQL (" not in output
+    assert output.endswith("dbt code as written (refs and Jinja not yet resolved):\n```sql\nselect 2\n```")
+    output, _ = run_tool(
+        tool_project(tool_relation("t", compiled_code="select 3", raw_code=over_limit)), ["s.t"], "s.t"
+    )
+    assert "```sql\nselect 3\n```" in output and output.endswith(too_long_written) and "bbb" not in output
+    # Both too long: the details of the relation and the two statements
+    output, _ = run_tool(
+        tool_project(tool_relation("t", materialization="table", compiled_code=over_limit, raw_code=over_limit)),
+        ["s.t"],
+        "s.t",
+    )
+    assert output.splitlines() == [
+        "dbt model for table s.t: t (model.proj.s.t)",
+        "Materialization: table",
+        "It selects from no other dbt models, seeds, snapshots or sources.",
+        too_long_compiled,
+        too_long_written,
+    ]
+
+
+def test_tool_says_there_is_no_code_only_when_neither_kind_is_stored():
+    output, _ = run_tool(tool_project(tool_relation("t", compiled_code="select 3")), ["s.t"], "s.t")
+    assert output.endswith("```sql\nselect 3\n```") and "dbt has no code stored for it." not in output
+    for compiled_code in (None, "", " \n\t"):
+        relation = tool_relation("t", compiled_code=compiled_code, raw_code="  \n")
+        output, _ = run_tool(tool_project(relation), ["s.t"], "s.t")
+        assert output.endswith("dbt has no code stored for it.") and "```" not in output and "Compiled" not in output
+
+
+def test_tool_caps_the_tags_ephemeral_models_and_meta_it_lists():
+    relation = tool_relation(
+        "t",
+        raw_code="select 1",
+        tags=[f"tag{number}" for number in range(53)],
+        ephemeral_upstreams=[f"eph{number}" for number in range(51)],
+        meta={"owner": "x" * 600},
+    )
+    lines = run_tool(tool_project(relation), ["s.t"], "s.t")[0].splitlines()
+    (tags,) = [line for line in lines if line.startswith("Tags: ")]
+    assert tags.endswith("tag48, tag49, ... and 3 more") and "tag50" not in tags
+    (ephemeral,) = [line for line in lines if line.startswith("Ephemeral models it uses")]
+    assert ephemeral.endswith("eph48, eph49, ... and 1 more") and "eph50" not in ephemeral
+    (meta,) = [line for line in lines if line.startswith("Meta: ")]
+    assert meta.endswith("x ... [cut: 113 more characters]") and len(meta) < 550
+    # Short lists and meta are shown as they are
+    relation = tool_relation("t", raw_code="select 1", tags=["a", "b"], ephemeral_upstreams=["e"], meta={"k": 1})
+    output, _ = run_tool(tool_project(relation), ["s.t"], "s.t")
+    assert (
+        'Tags: a, b\nMeta: {"k": 1}\nEphemeral models it uses (inlined into its compiled SQL as CTEs): e\n' in output
+    )
+
+
+def test_tool_replies_to_the_llm_when_reading_the_code_fails(tuva):
+    output, calls = run_tool(
+        tuva,
+        permitted=["terminology.race"],
+        table_name="terminology.race",
+        lookup_error=RuntimeError("relation dbt_relation does not exist"),
+    )
+    assert output == (
+        "The dbt code for terminology.race couldn't be read because of an internal error. Continue without it."
+    )
+    assert calls == {"by_name": 1, "commits": 0, "rollbacks": 1, "jinja_renders": 0}
 
 
 # The tool is offered only for dbt-sourced databases
 
 
-def setup_tools(dbt_sourced_db_ids: set[int]) -> list[str]:
+def setup_tools(dbt_sourced_db_ids: set[int], failing_db_ids: frozenset[int] = frozenset(), db=None) -> list[str]:
+    """The names of the tools a data chat is set up with. The dbt lookup raises for the failing databases."""
     agent = data_chat.DataChatAgent.__new__(data_chat.DataChatAgent)
-    agent.db = mock.MagicMock()
+    agent.db = db or mock.MagicMock()
     agent.db.commit = mock.AsyncMock()
+    agent.db.rollback = mock.AsyncMock()
     agent.conn_id = None
     agent.chat_metadata = SimpleNamespace(team_id=1, parent_msg_uuid=uuid.uuid4())
     agent.prompt_metadata = SimpleNamespace(user_id=1, client_id=1, user_uuid=uuid.uuid4())
@@ -1129,6 +1694,8 @@ def setup_tools(dbt_sourced_db_ids: set[int]) -> list[str]:
             return [SimpleNamespace(metadata=SimpleNamespace(name=self.name))]
 
     async def is_dbt_sourced(db, db_id):
+        if db_id in failing_db_ids:
+            raise RuntimeError("relation dbt_project does not exist")
         return db_id in dbt_sourced_db_ids
 
     with (
@@ -1147,6 +1714,29 @@ def setup_tools(dbt_sourced_db_ids: set[int]) -> list[str]:
 def test_the_dbt_code_tool_is_offered_only_for_dbt_sourced_databases():
     assert setup_tools(dbt_sourced_db_ids=set()) == ["sql_3", "sql_4", "plot"]
     assert setup_tools(dbt_sourced_db_ids={8}) == ["sql_3", "sql_4", "get_dbt_code_4", "plot"]
+
+
+def test_chat_is_set_up_without_the_dbt_code_tool_when_its_lookup_fails():
+    db = mock.MagicMock()
+    assert setup_tools(dbt_sourced_db_ids={7, 8}, failing_db_ids=frozenset({7, 8}), db=db) == [
+        "sql_3",
+        "sql_4",
+        "plot",
+    ]
+    # Each failed lookup is rolled back, so the statements that follow run in a working transaction
+    assert db.rollback.await_count == 2
+    # A lookup that fails for one database doesn't take the tool from another
+    db = mock.MagicMock()
+    assert setup_tools(dbt_sourced_db_ids={7, 8}, failing_db_ids=frozenset({7}), db=db) == [
+        "sql_3",
+        "sql_4",
+        "get_dbt_code_4",
+        "plot",
+    ]
+    assert db.rollback.await_count == 1
+    db = mock.MagicMock()
+    setup_tools(dbt_sourced_db_ids={8}, db=db)
+    db.rollback.assert_not_awaited()
 
 
 # A full manifest, when one is given

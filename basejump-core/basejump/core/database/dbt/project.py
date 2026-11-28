@@ -11,6 +11,7 @@ from typing import Optional
 from pydantic import BaseModel, Field, PrivateAttr
 
 from basejump.core.common.config.logconfig import set_logging
+from basejump.core.models import enums
 
 logger = set_logging(handler_option="stream", name=__name__)
 
@@ -18,6 +19,14 @@ logger = set_logging(handler_option="stream", name=__name__)
 RELATION_RESOURCE_TYPES = ("model", "seed", "snapshot", "source")
 # When a source and a node resolve to the same relation, the node is preferred since it has the code
 RESOURCE_TYPE_PREFERENCE = {"model": 0, "snapshot": 1, "seed": 2, "source": 3}
+# The warehouses where the database a connection names is the database dbt records for a relation, so the two can
+# be compared. Elsewhere they differ: dbt's database is the data catalog on Athena, and dbt has none on MySQL.
+DATABASE_COMPARABLE_TYPES = (
+    enums.DatabaseType.POSTGRES,
+    enums.DatabaseType.REDSHIFT,
+    enums.DatabaseType.SNOWFLAKE,
+    enums.DatabaseType.SQL_SERVER,
+)
 
 
 def is_case_insensitive_identifier(identifier: str) -> bool:
@@ -105,6 +114,17 @@ class DbtRelation(BaseModel):
         matches = [column for column in self.columns if column.name.casefold() == name.casefold()]
         return matches[0] if len(matches) == 1 else None
 
+    def is_in_database(self, database: Optional[str], database_type: Optional[enums.DatabaseType] = None) -> bool:
+        """Whether this relation is in the database a connection uses, as far as that can be told.
+
+        It is not when both databases are known, the warehouse is one where they can be compared (see
+        DATABASE_COMPARABLE_TYPES) and they differ. A table of the connection with the same schema and name as
+        such a relation is another table, so dbt's metadata and code for the relation don't describe it.
+        """
+        if not database or not self.database or database_type not in DATABASE_COMPARABLE_TYPES:
+            return True
+        return self.database.casefold() == database.casefold()
+
     def matches_identifier(self, identifier: str) -> bool:
         """Whether a warehouse table name is this relation's identifier.
 
@@ -151,17 +171,31 @@ class DbtProject(BaseModel):
         index = self._lookups()[0].get(unique_id)
         return self.relations[index] if index is not None else None
 
-    def find_relation(self, schema: str, identifier: str, database: Optional[str] = None) -> Optional[DbtRelation]:
+    def find_relation(
+        self,
+        schema: str,
+        identifier: str,
+        database: Optional[str] = None,
+        database_type: Optional[enums.DatabaseType] = None,
+    ) -> Optional[DbtRelation]:
         """Find the relation dbt builds or reads at schema.identifier in the warehouse.
 
-        Schema and identifier are matched as described in DbtRelation.matches_identifier. When relations in more
-        than one database have the same schema and identifier, the one in the given database (the database of the
-        connection) is chosen, and none is returned if that does not settle it.
+        Schema and identifier are matched as described in DbtRelation.matches_identifier. database is the database
+        of the connection. With database_type, a relation that dbt builds in another database is not a match (see
+        DbtRelation.is_in_database). When relations in more than one database still match, the one in the given
+        database is chosen, and none is returned if that does not settle it.
         """
         positions = self._lookups()[1].get((schema.casefold(), identifier.casefold()), [])
         candidates = [
-            self.relations[index] for index in positions if self.relations[index].matches_identifier(identifier)
+            self.relations[index]
+            for index in positions
+            if self.relations[index].matches_identifier(identifier)
+            and self.relations[index].is_in_database(database, database_type)
         ]
+        exact = [relation for relation in candidates if relation.identifier == identifier]
+        if exact and len(candidates) > len(exact):
+            # A table whose name differs from another only by case is the one spelled the same way
+            candidates = exact
         if len(candidates) > 1 and database:
             in_database = [
                 relation

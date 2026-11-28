@@ -14,6 +14,7 @@ import sqlalchemy as sa
 from basejump.core.common.config.logconfig import set_logging
 from basejump.core.database.dbt.project import DbtProject, DbtRelation
 from basejump.core.database.inspector.base import BaseInspector
+from basejump.core.models import enums
 
 logger = set_logging(handler_option="stream", name=__name__)
 
@@ -26,6 +27,7 @@ class DbtInspector(BaseInspector):
         database_name: Optional[str] = None,
         schemas: Optional[list[str]] = None,
         table_names_cache: Optional[dict[str, dict[str, str]]] = None,
+        database_type: Optional[enums.DatabaseType] = None,
     ):
         """
         Parameters
@@ -40,6 +42,9 @@ class DbtInspector(BaseInspector):
         schemas
             The rendered schema names configured on the connection. Foreign keys refer to these spellings, so that
             they match the schemas Basejump stores tables under.
+        database_type
+            The warehouse type of the connection. With it, a dbt relation built in another database than the
+            connection's does not describe a table of the connection (see DbtRelation.is_in_database).
         table_names_cache
             Where the table names of each schema are kept once listed. An inspector lasts for one connection, so
             passing the same dictionary to each one lists a schema once for a whole indexing run instead of once
@@ -48,6 +53,7 @@ class DbtInspector(BaseInspector):
         self.warehouse_inspector = warehouse_inspector
         self.project = project
         self.database_name = database_name
+        self.database_type = database_type
         self.schemas = schemas or []
         self._table_names: dict[str, dict[str, str]] = table_names_cache if table_names_cache is not None else {}
         self._columns: dict[tuple[Optional[str], str], list[dict]] = {}
@@ -95,7 +101,9 @@ class DbtInspector(BaseInspector):
     def get_relation(self, table_name: str, schema: Optional[str] = None) -> Optional[DbtRelation]:
         if not schema:
             return None
-        return self.project.find_relation(schema=schema, identifier=table_name, database=self.database_name)
+        return self.project.find_relation(
+            schema=schema, identifier=table_name, database=self.database_name, database_type=self.database_type
+        )
 
     def get_table_comment(self, table_name: str, schema: Optional[str] = None) -> dict:
         relation = self.get_relation(table_name=table_name, schema=schema)
@@ -177,7 +185,11 @@ class DbtInspector(BaseInspector):
                 self._table_names[schema].setdefault(str(name).casefold(), str(name))
         table_names_map = self._table_names[schema]
         table_name = table_names_map.get(relation.identifier) or table_names_map.get(relation.identifier.casefold())
-        if table_name is None or not relation.matches_identifier(table_name):
+        if (
+            table_name is None
+            or not relation.matches_identifier(table_name)
+            or not relation.is_in_database(self.database_name, self.database_type)
+        ):
             return None
         return schema, table_name
 

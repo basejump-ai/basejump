@@ -14,20 +14,35 @@ How tests and constraints are mapped:
 - With quote: false (quote_values: false), dbt puts the values into the SQL as written, so they are kept as their
   SQL text, except that a single quoted string literal is unwrapped to the string itself.
 - relationships tests and foreign key constraints give foreign keys whatever their severity or where filter, since
-  they still say which column joins to which. Tests of disabled nodes, and disabled tests, are ignored unless
-  include_disabled_tests is set (tests of nodes that are disabled or ephemeral are ignored either way, since there
-  is no table for them).
+  they still say which column joins to which. A column keeps one foreign key: a foreign key constraint is preferred
+  to a relationships test, and an enforced relationships test to one that only warns or has a where filter; among
+  equals the first one is kept. The others are counted in the skipped_extra_foreign_keys stat.
+- Disabled tests are ignored unless include_disabled_tests is set (tests of nodes that are disabled or ephemeral
+  are ignored either way, since there is no table for them). dbt doesn't record what a disabled test depends on,
+  so its table is taken from attached_node or its model argument, and the table a disabled relationships test
+  refers to from its to argument.
 - not_null, unique and unique combination tests, value range tests and not_null, unique and check constraints become
-  notes in the column or table description. Primary keys (constraints, or the primary_key dbt infers) set the
-  column's primary_key.
+  notes in the column or table description.
+- primary_key constraints set the primary key. Without one, the primary_key dbt infers is used only when an enabled,
+  enforced unique test (or unique combination test) covers exactly those columns: dbt infers it from any unique
+  test, including ones that only warn and combinations the key is just a part of.
+- dbt stores test arguments as written in YAML. A test whose values, bounds or columns still contain Jinja is
+  skipped (the skipped_unrendered_tests stat), and so is a test on an SQL expression instead of a column
+  (skipped_tests_on_expressions).
+
+Artifacts that can't be read, or whose content doesn't have the shape dbt writes, raise errors.DbtArtifactError.
+A catalog.json that describes none of the manifest's relations is rejected as belonging to another project.
 """
 
 import json
 import os
 import re
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Iterator, Optional, Union
+
+from pydantic import ValidationError
 
 from basejump.core.common.config.logconfig import set_logging
 from basejump.core.database.dbt.project import (
@@ -53,8 +68,13 @@ _REF_PATTERN = re.compile(
 )
 _SOURCE_PATTERN = re.compile(r"""^\s*source\(\s*(['"])(?P<source>[^'"]+)\1\s*,\s*(['"])(?P<table>[^'"]+)\3\s*\)\s*$""")
 _SOURCE_CALL = re.compile(r"""source\(\s*['"][^'"]+['"]\s*,\s*['"][^'"]+['"]\s*\)""")
+# A ref(...) or source(...) call anywhere in a test argument, such as "{{ get_where_subquery(ref('orders')) }}"
+_REFERENCE_CALL = re.compile(r"\b(?:ref|source)\([^()]*\)")
 _LEGACY_FK_EXPRESSION = re.compile(r"^\s*(?P<relation>[^()]+?)\s*\(\s*(?P<columns>[^()]+)\)\s*$")
 _IDENTIFIER_QUOTES = "\"`[]'"
+# A column name as opposed to an SQL expression. A quoted name may also contain spaces.
+_PLAIN_IDENTIFIER = re.compile(r"^[\w$]+$")
+_QUOTED_IDENTIFIER = re.compile(r"^[\w$ ]+$")
 
 ACCEPTED_VALUES_TESTS = {"accepted_values"}
 VALUES_IN_SET_TESTS = {
@@ -67,6 +87,14 @@ UNIQUE_TESTS = {"unique", "expect_column_values_to_be_unique"}
 RELATIONSHIPS_TESTS = {"relationships", "relationships_where"}
 UNIQUE_COMBINATION_TESTS = {"unique_combination_of_columns", "expect_compound_columns_to_be_unique"}
 RANGE_TESTS = {"accepted_range", "expect_column_values_to_be_between"}
+
+# Which foreign key a column keeps when dbt declares more than one: the highest of these, and the first among equals
+_FK_RANK_CONSTRAINT = 2
+_FK_RANK_ENFORCED_TEST = 1
+_FK_RANK_OTHER_TEST = 0
+
+# What reading an artifact with an unexpected shape raises
+_MALFORMED_ERRORS = (AttributeError, KeyError, TypeError, ValueError, ValidationError, RecursionError)
 
 
 def _artifact_kind_and_version(artifact: dict, expected_kind: str) -> int:
@@ -91,19 +119,25 @@ def load_artifact(source: ArtifactSource, kind: str) -> dict:
     """
     if isinstance(source, dict):
         artifact: Any = source
-    else:
+    elif isinstance(source, (bytes, bytearray, str, os.PathLike)):
         if isinstance(source, (bytes, bytearray)):
             raw = bytes(source)
         else:
-            path = Path(source)
             try:
-                raw = path.read_bytes()
-            except OSError as e:
-                raise errors.DbtArtifactError(f"Couldn't read the dbt {kind}.json at {path}: {e}") from e
+                raw = Path(source).read_bytes()
+            except (OSError, ValueError) as e:
+                # A path with a NUL character in it is a ValueError
+                raise errors.DbtArtifactError(f"Couldn't read the dbt {kind}.json at {source!r}: {e}") from e
         try:
             artifact = json.loads(raw)
+        except RecursionError as e:
+            raise errors.DbtArtifactError(f"The dbt {kind}.json isn't valid JSON: it is nested too deeply") from e
         except (UnicodeDecodeError, ValueError) as e:
             raise errors.DbtArtifactError(f"The dbt {kind}.json isn't valid JSON: {e}") from e
+    else:
+        raise errors.DbtArtifactError(
+            f"The dbt {kind}.json must be given as a path, bytes or parsed JSON, not {type(source).__name__}"
+        )
     if not isinstance(artifact, dict):
         raise errors.DbtArtifactError(f"The dbt {kind}.json must be a JSON object")
     version = _artifact_kind_and_version(artifact, expected_kind=kind)
@@ -116,7 +150,64 @@ def load_artifact(source: ArtifactSource, kind: str) -> dict:
         )
     if kind == "manifest" and not isinstance(artifact.get("nodes"), dict):
         raise errors.DbtArtifactError("The dbt manifest.json has no nodes")
+    _check_entries(artifact, kind, "nodes", unique_ids=kind == "manifest")
+    _check_entries(artifact, kind, "sources", unique_ids=kind == "manifest")
+    if kind == "manifest":
+        _check_disabled(artifact)
     return artifact
+
+
+def _check_entries(artifact: dict, kind: str, section: str, unique_ids: bool) -> None:
+    """Check that a section of an artifact (which may be missing or null) maps unique IDs to objects.
+
+    In a manifest, each object must also carry the unique ID it is listed under.
+    """
+    entries = artifact.get(section)
+    if entries is None:
+        return
+    if not isinstance(entries, dict):
+        raise errors.DbtArtifactError(f"The dbt {kind}.json is malformed: {section} must be an object")
+    for key, entry in entries.items():
+        if not isinstance(entry, dict):
+            raise errors.DbtArtifactError(
+                f"The dbt {kind}.json is malformed: the entry for {key!r} in {section} must be an object"
+            )
+        if unique_ids and entry.get("unique_id") != key:
+            raise errors.DbtArtifactError(
+                f"The dbt {kind}.json is malformed: the entry for {key!r} in {section} has no matching unique_id"
+            )
+
+
+def _check_disabled(manifest: dict) -> None:
+    """Check that the manifest's disabled section (which may be missing or null) maps unique IDs to lists of nodes."""
+    disabled = manifest.get("disabled")
+    if disabled is None:
+        return
+    if not isinstance(disabled, dict):
+        raise errors.DbtArtifactError("The dbt manifest.json is malformed: disabled must be an object")
+    for key, entries in disabled.items():
+        if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+            raise errors.DbtArtifactError(
+                f"The dbt manifest.json is malformed: the entry for {key!r} in disabled must be a list of objects"
+            )
+
+
+def _malformed_detail(error: Exception) -> str:
+    if isinstance(error, ValidationError):
+        first = error.errors()[0]
+        location = ".".join(str(part) for part in first["loc"])
+        return f"{error.title} {location}: {first['msg']}"
+    return f"{type(error).__name__}: {error}"
+
+
+def _has_jinja(value: Any) -> bool:
+    """Whether a test argument is still a Jinja template, which dbt only renders when it runs the test."""
+    return isinstance(value, str) and ("{{" in value or "{%" in value)
+
+
+def _column_key(name: Any) -> str:
+    """A column name in the form used to compare column sets: without identifier quotes and ignoring case."""
+    return strip_identifier_quotes(str(name)).casefold()
 
 
 def strip_identifier_quotes(name: str) -> str:
@@ -140,8 +231,11 @@ def _value_to_text(value: Any, quoted: bool) -> Optional[str]:
 
 
 def normalize_accepted_values(values: Any, quoted: bool = True) -> Optional[list[str]]:
-    """Turn the values of an accepted values test into the strings Basejump stores as distinct values."""
-    if not isinstance(values, (list, tuple)):
+    """Turn the values of an accepted values test into the strings Basejump stores as distinct values.
+
+    Returns None when the values are not known: they are not a list, or one of them is still a Jinja template.
+    """
+    if not isinstance(values, (list, tuple)) or any(_has_jinja(value) for value in values):
         return None
     normalized: list[str] = []
     for value in values:
@@ -184,6 +278,16 @@ class _TestCondition:
         return statement + "."
 
 
+@dataclass
+class _ForeignKeyCandidate:
+    foreign_key: DbtForeignKey
+    rank: int
+    # Identifies the test or constraint that declares it (a constraint on several columns declares several)
+    declaration: int
+    # The stat that counts the declaration when its foreign key is kept
+    stat: str
+
+
 class _ProjectBuilder:
     def __init__(self, manifest: dict, catalog: Optional[dict], include_disabled_tests: bool):
         self.manifest = manifest
@@ -195,6 +299,15 @@ class _ProjectBuilder:
         self.stats: dict[str, int] = defaultdict(int)
         self.relations: dict[str, DbtRelation] = {}
         self.ephemeral: dict[str, dict] = {}
+        # The column sets that an enabled, enforced unique or unique combination test covers, by relation
+        self.enforced_unique: dict[str, set[frozenset[str]]] = defaultdict(set)
+        # Every foreign key dbt declares, by relation and then by column (ignoring case), in the order read
+        self.foreign_key_candidates: dict[str, dict[str, list[_ForeignKeyCandidate]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        self.declarations = 0
+        # The unique ID of the node being read, to name it when it turns out to be malformed
+        self.reading: Optional[str] = None
 
     # Relations
 
@@ -233,7 +346,12 @@ class _ProjectBuilder:
             documented_by_name[name.casefold()] = (name, documented_column)
         ordered: list[tuple[str, dict, dict]] = []
         # The catalog lists the columns as the warehouse has them, in order, including undocumented ones
-        catalog_sorted = sorted(catalog_columns.items(), key=lambda item: (item[1] or {}).get("index") or 0)
+        try:
+            catalog_sorted = sorted(catalog_columns.items(), key=lambda item: (item[1] or {}).get("index") or 0)
+        except TypeError as e:
+            raise errors.DbtArtifactError(
+                f"The dbt catalog.json is malformed: the column indexes of {node['unique_id']} can't be ordered"
+            ) from e
         for key, catalog_column in catalog_sorted:
             name = str((catalog_column or {}).get("name") or key)
             _, documented_column = documented_by_name.pop(name.casefold(), (name, {}))
@@ -317,6 +435,7 @@ class _ProjectBuilder:
 
     def _collect_relations(self) -> None:
         for node in self.nodes.values():
+            self.reading = node["unique_id"]
             resource_type = node.get("resource_type")
             if resource_type not in RELATION_RESOURCE_TYPES:
                 continue
@@ -329,6 +448,7 @@ class _ProjectBuilder:
                 continue
             self._add_relation(node)
         for source in self.sources.values():
+            self.reading = source["unique_id"]
             if not self._enabled(source):
                 self.stats["skipped_disabled_nodes"] += 1
                 continue
@@ -339,6 +459,26 @@ class _ProjectBuilder:
             for entry in entries
             if entry.get("resource_type") in RELATION_RESOURCE_TYPES
         )
+        self.reading = None
+
+    def _check_catalog(self) -> None:
+        """Count the relations the catalog describes, and reject a catalog that only describes other relations.
+
+        A catalog with no entries at all is accepted and adds nothing: dbt docs generate --empty-catalog writes one.
+        """
+        if self.catalog is None:
+            return
+        matched = 0
+        for relation in self.relations.values():
+            section = self.catalog.get("sources" if relation.resource_type == "source" else "nodes") or {}
+            matched += relation.unique_id in section
+        has_entries = bool(self.catalog.get("nodes") or self.catalog.get("sources"))
+        if self.relations and has_entries and not matched:
+            raise errors.DbtArtifactError(
+                "The dbt catalog.json doesn't belong to this manifest.json: it has no entry for any of the "
+                "manifest's relations. Use the catalog.json that dbt docs generate wrote for the same project."
+            )
+        self.stats["catalog_relations_matched"] = matched
 
     def _upstreams(self, unique_id: str, seen: set[str]) -> tuple[list[str], list[str]]:
         """The relations a node selects from, looking through ephemeral models, and the ephemeral models used."""
@@ -407,27 +547,46 @@ class _ProjectBuilder:
             return None
         return self._find_by_relation_name(reference)
 
+    def _resolve_argument(self, value: Any) -> Optional[str]:
+        """Find the relation named by a test's model or to argument.
+
+        The argument is kept as written: a ref(...) or source(...) call, possibly inside Jinja, or a relation name.
+        """
+        if not isinstance(value, str):
+            return None
+        call = _REFERENCE_CALL.search(value)
+        if call:
+            return self.resolve_reference(call.group(0))
+        return None if _has_jinja(value) else self.resolve_reference(value)
+
     # Tests
 
-    def _iter_tests(self):
+    def _iter_tests(self) -> Iterator[tuple[dict, bool]]:
+        """Every test with whether it is disabled: by its config, or by being in the manifest's disabled section."""
         for test in self.nodes.values():
             if test.get("resource_type") == "test":
-                yield test
+                yield test, not self._enabled(test)
         for entries in (self.manifest.get("disabled") or {}).values():
             for entry in entries:
                 if entry.get("resource_type") == "test":
-                    yield entry
+                    yield entry, True
 
-    def _tested_relation(self, test: dict) -> Optional[DbtRelation]:
+    def _tested_relation(self, test: dict, disabled: bool) -> Optional[DbtRelation]:
         """The relation a generic test is declared on.
 
         dbt names it in attached_node, except for a test on a source, where attached_node is empty and the source
         is the test's dependency. A relationships test on a source also depends on the relation it refers to, so
         the source is told apart by the test's model argument, which contains source('name', 'table').
+
+        dbt leaves the dependencies of a disabled test empty or incomplete, so for a disabled test only the model
+        argument is used.
         """
         attached_node = test.get("attached_node")
         if attached_node:
             return self.relations.get(attached_node)
+        if disabled:
+            tested = self._resolve_argument(_test_kwargs(test).get("model"))
+            return self.relations.get(tested) if tested else None
         dependencies = [
             dependency
             for dependency in (test.get("depends_on") or {}).get("nodes") or []
@@ -441,26 +600,38 @@ class _ProjectBuilder:
 
     def _apply_tests(self) -> None:
         accepted: dict[tuple[str, str], list[list[str]]] = defaultdict(list)
-        for test in self._iter_tests():
+        for test, disabled in self._iter_tests():
+            self.reading = test.get("unique_id")
             test_metadata = test.get("test_metadata")
             if not test_metadata:
                 self.stats["skipped_singular_tests"] += 1
                 continue
-            relation = self._tested_relation(test)
+            relation = self._tested_relation(test, disabled)
             if relation is None:
                 self.stats["skipped_tests_without_a_table"] += 1
                 continue
-            if not self._enabled(test) and not self.include_disabled_tests:
+            if disabled and not self.include_disabled_tests:
                 self.stats["skipped_disabled_tests"] += 1
                 continue
             name = str(test_metadata.get("name"))
             kwargs = _test_kwargs(test)
             condition = _TestCondition(test, kwargs)
+            # Whether the warehouse data is known to pass the test: dbt runs it, on every row, and fails the build
+            enforced = condition.enforced and not disabled
             column_name = test.get("column_name") or kwargs.get("column_name")
-            column = relation.get_column(strip_identifier_quotes(str(column_name))) if column_name else None
-            if column_name and column is None:
-                column = DbtColumn(name=strip_identifier_quotes(str(column_name)))
-                relation.columns.append(column)
+            column: Optional[DbtColumn] = None
+            if column_name:
+                plain_name = strip_identifier_quotes(str(column_name))
+                column = relation.get_column(plain_name)
+                if column is None:
+                    # A column that isn't documented is added, but column_name can also be an SQL expression,
+                    # such as lower(customer_id), which is not a column to describe
+                    quoted = plain_name != str(column_name).strip()
+                    if not (_QUOTED_IDENTIFIER if quoted else _PLAIN_IDENTIFIER).match(plain_name):
+                        self.stats["skipped_tests_on_expressions"] += 1
+                        continue
+                    column = DbtColumn(name=plain_name)
+                    relation.columns.append(column)
             if name in ACCEPTED_VALUES_TESTS or name in VALUES_IN_SET_TESTS:
                 if column is None:
                     continue
@@ -485,31 +656,40 @@ class _ProjectBuilder:
                 self.stats["mapped_not_null_tests"] += 1
             elif name in UNIQUE_TESTS and column is not None:
                 column.notes.append(condition.qualify("Unique"))
+                if enforced:
+                    self.enforced_unique[relation.unique_id].add(frozenset({_column_key(column.name)}))
                 self.stats["mapped_unique_tests"] += 1
             elif name in RELATIONSHIPS_TESTS and column is not None:
-                if self._add_relationship(relation, column, test, kwargs):
-                    self.stats["mapped_relationships_tests"] += 1
-                else:
+                rank = _FK_RANK_ENFORCED_TEST if enforced else _FK_RANK_OTHER_TEST
+                if not self._add_relationship(relation, column, test, kwargs, disabled=disabled, rank=rank):
                     self.stats["skipped_relationships_tests_without_a_table"] += 1
             elif name in UNIQUE_COMBINATION_TESTS:
-                combination = kwargs.get("combination_of_columns") or kwargs.get("column_list") or []
-                combination = [
-                    strip_identifier_quotes(str(item))
-                    for item in combination
-                    if isinstance(item, str) and "{{" not in item and "{%" not in item
-                ]
-                if combination:
+                combination = kwargs.get("combination_of_columns") or kwargs.get("column_list")
+                if not combination:
+                    self.stats["unmapped_tests"] += 1
+                elif not isinstance(combination, list) or not all(
+                    isinstance(item, str) and not _has_jinja(item) for item in combination
+                ):
+                    # Leaving out a column that is still a template would claim uniqueness on too few columns
+                    self.stats["skipped_unrendered_tests"] += 1
+                else:
+                    combination = [strip_identifier_quotes(item) for item in combination]
                     relation.notes.append(
                         condition.qualify(f"Each row is unique on the combination of {', '.join(combination)}")
                     )
+                    if enforced:
+                        self.enforced_unique[relation.unique_id].add(frozenset(map(_column_key, combination)))
                     self.stats["mapped_unique_combination_tests"] += 1
             elif name in RANGE_TESTS and column is not None:
                 note = self._range_note(kwargs, condition)
                 if note:
                     column.notes.append(note)
                     self.stats["mapped_range_tests"] += 1
+                elif _has_jinja(kwargs.get("min_value")) or _has_jinja(kwargs.get("max_value")):
+                    self.stats["skipped_unrendered_tests"] += 1
             else:
                 self.stats["unmapped_tests"] += 1
+        self.reading = None
         for (unique_id, column_name), value_lists in accepted.items():
             column = self.relations[unique_id].get_column(column_name)
             if column is None:
@@ -522,6 +702,8 @@ class _ProjectBuilder:
     @staticmethod
     def _range_note(kwargs: dict, condition: _TestCondition) -> Optional[str]:
         min_value, max_value = kwargs.get("min_value"), kwargs.get("max_value")
+        if _has_jinja(min_value) or _has_jinja(max_value):
+            return None
         strictly = kwargs.get("strictly") is True or kwargs.get("inclusive") is False
         if min_value is not None and max_value is not None:
             statement = f"Values are between {min_value} and {max_value}"
@@ -535,24 +717,30 @@ class _ProjectBuilder:
             return None
         return condition.qualify(statement)
 
-    def _add_relationship(self, relation: DbtRelation, column: DbtColumn, test: dict, kwargs: dict) -> bool:
+    def _add_relationship(
+        self, relation: DbtRelation, column: DbtColumn, test: dict, kwargs: dict, disabled: bool, rank: int
+    ) -> bool:
+        """Record the foreign key a relationships test declares. Returns False when its target isn't a relation."""
         to_column = kwargs.get("field")
         if not to_column:
             return False
-        other_nodes = [
-            dependency
-            for dependency in (test.get("depends_on") or {}).get("nodes") or []
-            if dependency != relation.unique_id
-        ]
-        if not other_nodes:
+        named_target = self._resolve_argument(kwargs.get("to"))
+        dependencies = (test.get("depends_on") or {}).get("nodes") or []
+        other_nodes = [dependency for dependency in dependencies if dependency != relation.unique_id]
+        target: Optional[str]
+        if disabled or not dependencies:
+            # dbt records no (or not all) dependencies for a disabled test, so they say nothing about the target
+            target = named_target
+        elif not other_nodes:
             # A relationships test from a model to itself depends only on that model
-            target: Optional[str] = relation.unique_id
+            target = relation.unique_id if named_target in (None, relation.unique_id) else None
         elif len(other_nodes) == 1:
             target = other_nodes[0]
         else:
-            target = self.resolve_reference(kwargs.get("to"))
+            target = named_target
         if target is None or target not in self.relations:
             return False
+        self.declarations += 1
         self._add_foreign_key(
             relation,
             DbtForeignKey(
@@ -561,15 +749,39 @@ class _ProjectBuilder:
                 to_column=strip_identifier_quotes(str(to_column)),
                 origin="relationships test",
             ),
+            rank=rank,
+            stat="mapped_relationships_tests",
         )
         return True
 
-    @staticmethod
-    def _add_foreign_key(relation: DbtRelation, foreign_key: DbtForeignKey) -> None:
-        for existing in relation.foreign_keys:
-            if existing.column.casefold() == foreign_key.column.casefold():
-                return
-        relation.foreign_keys.append(foreign_key)
+    def _add_foreign_key(self, relation: DbtRelation, foreign_key: DbtForeignKey, rank: int, stat: str) -> None:
+        candidate = _ForeignKeyCandidate(foreign_key=foreign_key, rank=rank, declaration=self.declarations, stat=stat)
+        self.foreign_key_candidates[relation.unique_id][foreign_key.column.casefold()].append(candidate)
+
+    def _resolve_foreign_keys(self) -> None:
+        """Give each column the one foreign key Basejump can store for it, and count what was kept and dropped.
+
+        A test or constraint counts as mapped when a foreign key it declares is kept, or is the same as the one
+        kept. Every other foreign key counts in skipped_extra_foreign_keys.
+        """
+        for unique_id, by_column in self.foreign_key_candidates.items():
+            relation = self.relations[unique_id]
+            mapped: dict[int, str] = {}
+            for candidates in by_column.values():
+                # max returns the first of the candidates that share the highest rank
+                kept = max(candidates, key=lambda candidate: candidate.rank)
+                relation.foreign_keys.append(kept.foreign_key)
+                for candidate in candidates:
+                    same = (
+                        candidate.foreign_key.to_unique_id == kept.foreign_key.to_unique_id
+                        and candidate.foreign_key.to_column.casefold() == kept.foreign_key.to_column.casefold()
+                    )
+                    if same:
+                        mapped[candidate.declaration] = candidate.stat
+                    else:
+                        self.stats["skipped_extra_foreign_keys"] += 1
+            for stat in mapped.values():
+                self.stats[stat] += 1
 
     # Constraints
 
@@ -587,6 +799,10 @@ class _ProjectBuilder:
 
     def _apply_constraint(self, relation: DbtRelation, constraint: dict, columns: list[str]) -> None:
         constraint_type = str(constraint.get("type") or "").lower()
+        if any(_has_jinja(column_name) for column_name in columns):
+            # A template is not a column name, and a key or note without that column would be wrong
+            self.stats["skipped_unrendered_constraints"] += 1
+            return
         if constraint_type == "primary_key":
             for column_name in columns:
                 if column_name not in relation.primary_key:
@@ -597,12 +813,14 @@ class _ProjectBuilder:
             if target is None or len(to_columns) != len(columns):
                 self.stats["skipped_foreign_key_constraints"] += 1
                 return
+            self.declarations += 1
             for column_name, to_column in zip(columns, to_columns):
                 self._add_foreign_key(
                     relation,
                     DbtForeignKey(column=column_name, to_unique_id=target, to_column=to_column, origin="constraint"),
+                    rank=_FK_RANK_CONSTRAINT,
+                    stat="mapped_foreign_key_constraints",
                 )
-            self.stats["mapped_foreign_key_constraints"] += 1
         elif constraint_type in ("not_null", "unique"):
             statement = "Never null." if constraint_type == "not_null" else "Unique."
             if len(columns) == 1:
@@ -622,6 +840,7 @@ class _ProjectBuilder:
 
     def _apply_constraints(self) -> None:
         for unique_id, relation in self.relations.items():
+            self.reading = unique_id
             node = self.nodes.get(unique_id) or {}
             for constraint in node.get("constraints") or []:
                 columns = [strip_identifier_quotes(str(column)) for column in constraint.get("columns") or []]
@@ -630,21 +849,50 @@ class _ProjectBuilder:
                 column_name = strip_identifier_quotes(str(documented_column.get("name") or key))
                 for constraint in documented_column.get("constraints") or []:
                     self._apply_constraint(relation, constraint, [column_name])
-            # dbt 1.9 and later infer a model's primary key from its constraints and unique and not_null tests
             if not relation.primary_key:
-                relation.primary_key = [
-                    strip_identifier_quotes(str(column)) for column in node.get("primary_key") or []
-                ]
+                relation.primary_key = self._inferred_primary_key(relation, node)
             for column_name in relation.primary_key:
                 column = relation.get_column(column_name)
                 if column is not None:
                     column.primary_key = True
+        self.reading = None
+
+    def _inferred_primary_key(self, relation: DbtRelation, node: dict) -> list[str]:
+        """The primary key dbt infers for a model without a primary_key constraint, when the data is sure to have it.
+
+        dbt 1.9 and later infer the key from the not_null columns of any unique or unique combination test: also of
+        a test that only warns or is disabled, and of a combination the columns are only a part of. So the key is
+        kept only when an enabled, enforced unique or unique combination test covers exactly its columns.
+        """
+        inferred = node.get("primary_key") or []
+        if isinstance(inferred, str):
+            inferred = [inferred]
+        if not inferred:
+            return []
+        columns = [strip_identifier_quotes(str(column)) for column in inferred]
+        backed = frozenset(map(_column_key, columns)) in self.enforced_unique.get(relation.unique_id, set())
+        if not backed or any(_has_jinja(column) for column in columns):
+            self.stats["skipped_inferred_primary_keys"] += 1
+            return []
+        return columns
 
     def build(self) -> DbtProject:
+        try:
+            return self._build()
+        except errors.DbtArtifactError:
+            raise
+        except _MALFORMED_ERRORS as e:
+            artifacts = "manifest.json" if self.catalog is None else "manifest.json or catalog.json"
+            where = f" (while reading {self.reading})" if self.reading else ""
+            raise errors.DbtArtifactError(f"The dbt {artifacts} is malformed{where}: {_malformed_detail(e)}") from e
+
+    def _build(self) -> DbtProject:
         self._collect_relations()
+        self._check_catalog()
         self._link_upstreams()
         self._apply_tests()
         self._apply_constraints()
+        self._resolve_foreign_keys()
         version = _artifact_kind_and_version(self.manifest, expected_kind="manifest")
         project = DbtProject(
             project_name=self.metadata.get("project_name"),
@@ -681,7 +929,8 @@ def read_dbt_project(
     Raises
     ------
     errors.DbtArtifactError
-        If an artifact can't be read or isn't a dbt artifact of the expected kind.
+        If an artifact can't be read, isn't a dbt artifact of the expected kind or is malformed, or if the catalog
+        describes none of the manifest's relations.
     errors.UnsupportedDbtArtifact
         If an artifact uses a schema version that isn't supported.
     """

@@ -339,3 +339,62 @@ def test_sql_tool_returns_runner_rejection_to_the_llm():
     msg = asyncio.run(tool._run_sql("SELECT 1"))
     assert msg.startswith("Only a single read-only query can be run")
     assert tool.sql_query_created is False
+
+
+# The length limit
+
+
+def _query_of_length(length: int) -> str:
+    """A valid query padded with spaces to exactly the given length."""
+    return "SELECT 1".ljust(length)
+
+
+def test_long_query_under_the_limit_is_not_cut_or_rejected():
+    values = ", ".join(f"'value_{number}'" for number in range(20_000))
+    sql_query = f"SELECT id FROM sales.customers WHERE name IN ({values})"
+    assert 200_000 < len(sql_query) < read_only.MAX_SQL_QUERY_CHARS
+    parsed = read_only.ensure_read_only_sql(sql_query=sql_query, sqlglot_dialect="postgres")
+    assert "'value_19999'" in parsed.sql(dialect="postgres")
+
+
+def test_query_exactly_at_the_limit_passes():
+    read_only.ensure_read_only_sql(
+        sql_query=_query_of_length(read_only.MAX_SQL_QUERY_CHARS), sqlglot_dialect="postgres"
+    )
+
+
+def test_query_over_the_limit_is_rejected_without_being_parsed(monkeypatch):
+    def must_not_parse(*args, **kwargs):
+        raise AssertionError("A query over the length limit must not be parsed")
+
+    monkeypatch.setattr(read_only.sqlglot, "parse", must_not_parse)
+    monkeypatch.setattr(read_only.sqlglot, "tokenize", must_not_parse)
+    with pytest.raises(errors.SQLQueryTooLongError) as exc_info:
+        read_only.ensure_read_only_sql(
+            sql_query=_query_of_length(read_only.MAX_SQL_QUERY_CHARS + 1), sqlglot_dialect="mysql"
+        )
+    message = str(exc_info.value)
+    assert "1,000,001 characters long" in message
+    assert "longer than 1,000,000 characters are not allowed" in message
+    assert "Write a shorter query" in message
+    # Not the read-only wording, which would tell the LLM to rewrite the query as one SELECT
+    assert "read-only" not in message
+    assert isinstance(exc_info.value, errors.ReadOnlySQLError)
+
+
+def test_sql_tool_tells_the_llm_a_query_is_too_long(monkeypatch):
+    monkeypatch.setattr(read_only, "MAX_SQL_QUERY_CHARS", 50)
+    tool = _sql_tool()
+    sql_query = _query_of_length(51)
+    message = asyncio.run(tool.run_sql(sql_query))
+    assert (
+        message == "The SQL query is 51 characters long. Queries longer than 50 characters are not allowed, so it "
+        "was not run. Write a shorter query."
+    )
+
+
+def test_client_query_runner_rejects_a_query_that_is_too_long_before_connecting(monkeypatch):
+    monkeypatch.setattr(read_only, "MAX_SQL_QUERY_CHARS", 50)
+    runner = _runner(ClientQueryRunner, sql_query=_query_of_length(51))
+    with pytest.raises(errors.SQLQueryTooLongError):
+        runner.run_client_query()

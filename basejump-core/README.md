@@ -40,9 +40,10 @@ Modify the `client_conn_params` in basejump-demo/settings to your own test datab
 If a dbt project builds the tables, Basejump can describe them with dbt's metadata instead of only what the warehouse
 reports. dbt describes and the warehouse executes: Basejump still connects to the warehouse, which decides which
 tables and columns exist and which the connection may read, and runs every query. dbt adds table and column
-descriptions, column types, foreign keys (from `relationships` tests and contract constraints), primary keys, notes
-from `not_null`, `unique` and similar tests, and the accepted values of columns, which the agent then checks WHERE
-clause values against without querying the column. Only dbt's JSON artifacts are read, so dbt itself isn't needed.
+descriptions, foreign keys (from `relationships` tests and contract constraints), primary keys, notes from
+`not_null`, `unique` and similar tests, and the accepted values of columns, which the agent then checks WHERE
+clause values against without querying the column. A column's type is the warehouse's; dbt's type is used only when
+the warehouse reports none. Only dbt's JSON artifacts are read, so dbt itself isn't needed.
 
 ```python
 from basejump.core.database.crud import crud_dbt

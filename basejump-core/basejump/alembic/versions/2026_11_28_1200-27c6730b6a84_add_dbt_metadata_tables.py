@@ -31,36 +31,45 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 TABLES = ("dbt_project", "dbt_relation")
-# The client schemas are connect followed by the client ID
-CLIENT_SCHEMA_PATTERN = "^connect[0-9]+$"
 
 
 def client_views_sql(create: bool) -> str:
-    """SQL that creates (or drops) the per-client views of the new tables in every client schema that exists.
+    """SQL that creates (or drops) the per-client views of the new tables for every client.
 
-    It finds the schemas when it runs, so it gives the same result in online and offline (--sql) mode.
+    The clients come from account.client, and a client is skipped if its schema (connect followed by the client
+    ID) does not exist. Schemas are not matched by name, because connect0 and any other schema named like a
+    client schema belong to no client: connect0 can hold real tables, and a view left in a schema whose number a
+    later client receives would make creating that client fail.
+
+    The clients are found when the SQL runs, so it gives the same result in online and offline (--sql) mode.
     """
     statements = []
     for table in TABLES:
         # Built with quote_ident and || rather than format(), since alembic doubles % signs in offline mode
         if create:
             statements.append(
-                "EXECUTE 'CREATE OR REPLACE VIEW ' || quote_ident(client_schema) || '."
+                "EXECUTE 'CREATE OR REPLACE VIEW ' || quote_ident(client.client_schema) || '."
                 + table
                 + " WITH (security_invoker=TRUE) AS SELECT * FROM connect."
                 + table
-                + " WHERE client_id = ' || substring(client_schema from 8)::int;"
+                + " WHERE client_id = ' || client.client_id;"
             )
         else:
-            statements.append("EXECUTE 'DROP VIEW IF EXISTS ' || quote_ident(client_schema) || '." + table + "';")
+            statements.append(
+                "EXECUTE 'DROP VIEW IF EXISTS ' || quote_ident(client.client_schema) || '." + table + "';"
+            )
     body = "\n        ".join(statements)
     return f"""
 DO $$
 DECLARE
-    client_schema text;
+    client record;
 BEGIN
-    FOR client_schema IN
-        SELECT schema_name FROM information_schema.schemata WHERE schema_name ~ '{CLIENT_SCHEMA_PATTERN}'
+    FOR client IN
+        SELECT client_id, 'connect' || client_id::text AS client_schema
+        FROM account.client
+        WHERE client_id > 0
+            AND EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'connect' || client_id::text)
+        ORDER BY client_id
     LOOP
         {body}
     END LOOP;
@@ -114,5 +123,5 @@ def upgrade() -> None:
 def downgrade() -> None:
     """Downgrade schema."""
     op.execute(client_views_sql(create=False))
-    op.drop_table("dbt_relation", schema="connect")
-    op.drop_table("dbt_project", schema="connect")
+    op.drop_table("dbt_relation", schema="connect", if_exists=True)
+    op.drop_table("dbt_project", schema="connect", if_exists=True)

@@ -16,6 +16,11 @@ from sqlglot.dialects.snowflake import Snowflake
 
 from basejump.core.models import enums, errors
 
+# The longest SQL query, in characters, that may be run against a client database. It is far above any query the
+# LLM writes for a question, so a real query is never refused or cut. A longer one is rejected whole and the LLM is
+# told why, before the SQL is parsed: parsing time and memory grow with the length of the text.
+MAX_SQL_QUERY_CHARS = 1_000_000
+
 # Root node types that are queries. Parenthesised queries (exp.Subquery) are unwrapped before this check.
 _QUERY_ROOT_TYPES: tuple[type[exp.Expression], ...] = (exp.Select, exp.SetOperation)
 
@@ -208,8 +213,11 @@ def _is_snowflake_nextval(node: exp.Expression) -> bool:
 def ensure_read_only_sql(sql_query: str, sqlglot_dialect: str) -> exp.Expression:
     """Raise errors.ReadOnlySQLError unless sql_query is exactly one read-only query.
 
-    Returns the parsed query so callers can reuse it.
+    A query longer than MAX_SQL_QUERY_CHARS raises errors.SQLQueryTooLongError, which is a ReadOnlySQLError, without
+    being parsed. Returns the parsed query so callers can reuse it.
     """
+    if len(sql_query) > MAX_SQL_QUERY_CHARS:
+        raise errors.SQLQueryTooLongError(length=len(sql_query), max_length=MAX_SQL_QUERY_CHARS)
     _check_comments(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
     statements = _parse(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
     if not statements:

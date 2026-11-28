@@ -121,6 +121,7 @@ class TableManager:
             warehouse_inspector=inspector,
             project=self.dbt_project,
             database_name=self.conn_params.database_name,
+            database_type=self.db_type,
             schemas=rendered_schemas,
             table_names_cache=self._dbt_table_names,
         )
