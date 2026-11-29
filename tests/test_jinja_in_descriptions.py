@@ -8,7 +8,7 @@ LLM: the vector search is replaced with fixed table info. Run them with --noconf
 
 import re
 from types import SimpleNamespace
-from typing import Optional
+from typing import Optional, Union
 from unittest import mock
 
 import pytest
@@ -52,11 +52,13 @@ def make_tool(schemas: list[sch.DBSchema]) -> TableRetrieverTool:
     return tool
 
 
-async def get_tables_prompt(schemas: list[sch.DBSchema], table_info: str) -> str:
+async def get_tables_prompt(schemas: list[sch.DBSchema], table_info: Union[str, list[str]]) -> str:
+    """The prompt for the retrieved tables, given the info of one table or of each of several"""
+    tables = [table_info] if isinstance(table_info, str) else table_info
     tool = make_tool(schemas)
     with (
         mock.patch.object(TableRetrieverTool, "use_sub_questions", mock.AsyncMock(return_value=[])),
-        mock.patch.object(TableRetrieverTool, "get_sql_tables_helper", mock.AsyncMock(return_value=[table_info])),
+        mock.patch.object(TableRetrieverTool, "get_sql_tables_helper", mock.AsyncMock(return_value=tables)),
         mock.patch("basejump.core.service.agents.tools.utils.update_llm_tokens", mock.AsyncMock()),
     ):
         return await tool.get_sql_tables(inquiry="How many orders are there?")
@@ -131,7 +133,113 @@ async def test_several_templated_schemas_each_use_their_own_values():
         sch.DBSchema(schema_nm="{{ env }}", jinja_values={"env": "prod"}),
         sch.DBSchema(schema_nm="geo{{ region }}", jinja_values={"region": "_nw"}),
     ]
-    table_info = make_table_info("{{ env }}", "Orders") + make_table_info("geo{{ region }}", "Regional {{ x }}")
-    prompt = await get_tables_prompt(schemas, table_info)
-    assert table_info.replace("{{ env }}", "prod").replace("geo{{ region }}", "geo_nw") in prompt
+    tables = [make_table_info("{{ env }}", "Orders"), make_table_info("geo{{ region }}", "Regional {{ x }}")]
+    prompt = await get_tables_prompt(schemas, tables)
+    assert tables[0].replace("{{ env }}", "prod") in prompt
+    assert tables[1].replace("geo{{ region }}", "geo_nw") in prompt
     assert "Regional {{ x }}" in prompt
+
+
+async def test_schema_name_stored_with_other_spacing_is_rendered():
+    schema = sch.DBSchema(schema_nm="{{ env }}_{{ region }}", jinja_values={"env": "prod", "region": "nw"})
+    table_info = make_table_info("{{env}}_{{  region}}", "Orders")
+    prompt = await get_tables_prompt([schema], table_info)
+    assert "{{" not in prompt
+    assert table_info.replace("{{env}}_{{  region}}", "prod_nw") in prompt
+
+
+async def test_templated_table_name_of_no_schema_is_unresolved():
+    schema = sch.DBSchema(schema_nm="public")
+    with pytest.raises(Exception, match=re.escape(constants.UNRESOLVED_JINJA)):
+        await get_tables_prompt([schema], make_table_info("{{ env }}", "Orders"))
+
+
+async def test_templated_foreign_key_table_name_of_no_schema_is_unresolved():
+    schema = sch.DBSchema(schema_nm="public")
+    table_info = make_table_info("public", "Orders").replace("public.customers", "'{{ env }}.customers'")
+    assert "foreign_key_table_name: '{{ env }}.customers'" in table_info
+    with pytest.raises(Exception, match=re.escape(constants.UNRESOLVED_JINJA)):
+        await get_tables_prompt([schema], table_info)
+
+
+async def test_schema_templated_with_block_tags_is_rendered():
+    schema_nm = "{% if prod %}p{% else %}d{% endif %}_x"
+    schema = sch.DBSchema(schema_nm=schema_nm, jinja_values={"prod": "1"})
+    table_info = make_table_info(schema_nm, "Orders")
+    prompt = await get_tables_prompt([schema], table_info)
+    assert "{%" not in prompt
+    assert table_info.replace(schema_nm, "p_x") in prompt
+
+
+async def test_schema_that_handles_its_missing_variable_is_rendered():
+    schema_nm = "{{ env }}{{ suffix | default('_v1') }}"
+    schema = sch.DBSchema(schema_nm=schema_nm, jinja_values={"env": "prod"})
+    prompt = await get_tables_prompt([schema], make_table_info(schema_nm, "Orders"))
+    assert "{{" not in prompt
+    assert "prod_v1.orders" in prompt
+    assert "prod_v1.customers" in prompt
+
+
+async def test_schema_name_that_yaml_escapes_is_rendered():
+    schema_nm = """{{ a | default('x') }}_{{ b | default("y") }}"""
+    schema = sch.DBSchema(schema_nm=schema_nm, jinja_values={"a": "p", "b": "q"})
+    table_info = make_table_info(schema_nm, "Orders")
+    # The name is not in the table info as it is written in the schema
+    assert schema_nm not in table_info
+    prompt = await get_tables_prompt([schema], table_info)
+    assert "{{" not in prompt
+    assert 'table_name: "p_q.orders"' in prompt
+    assert 'foreign_key_table_name: "p_q.customers"' in prompt
+
+
+@pytest.mark.parametrize("schema_nm", ["raw_{{", "raw_{% if", "{{ env"])
+async def test_schema_name_that_is_not_a_valid_template_is_kept(schema_nm: str):
+    schema = sch.DBSchema(schema_nm=schema_nm)
+    table_info = make_table_info(schema_nm, "Orders")
+    prompt = await get_tables_prompt([schema], table_info)
+    assert table_info in prompt
+
+
+SCHEMA_MENTIONS = [
+    "Copied from the {{ env }} schema every night",
+    "Query it as {{ env }}.orders",
+    "table_name: '{{ env }}.orders'",
+    "Multiline\n  foreign_key_table_name: '{{ env }}.customers'\nend",
+]
+
+
+@pytest.mark.parametrize("mention", SCHEMA_MENTIONS)
+async def test_templated_schema_mentioned_in_metadata_is_kept(mention: str):
+    schema = sch.DBSchema(schema_nm="{{ env }}", jinja_values={"env": "prod"})
+    table = sch.SQLTable(
+        table_name="{{ env }}.orders",
+        full_table_name="{{ env }}.orders",
+        table_schema="{{ env }}",
+        context_str=mention,
+        columns=[
+            sch.SQLTableColumn(
+                column_name="customer_id",
+                column_type="INTEGER",
+                description=mention,
+                foreign_key_table_name="{{ env }}.customers",
+                foreign_key_column_name="id",
+                distinct_values=[mention],
+            )
+        ],
+    )
+    table.table_name, table.full_table_name = "prod.orders", "prod.orders"
+    table.columns[0].foreign_key_table_name = "prod.customers"
+    expected = TableManager.format_table_info(table).replace("prod.orders", "'prod.orders'", 1)
+    expected = expected.replace("foreign_key_table_name: prod.customers", "foreign_key_table_name: 'prod.customers'")
+    table.table_name, table.full_table_name = "{{ env }}.orders", "{{ env }}.orders"
+    table.columns[0].foreign_key_table_name = "{{ env }}.customers"
+    prompt = await get_tables_prompt([schema], TableManager.format_table_info(table))
+    assert expected in prompt
+
+
+@pytest.mark.parametrize("mention", SCHEMA_MENTIONS)
+async def test_unrendered_schema_mentioned_in_metadata_of_another_schema_is_kept(mention: str):
+    schemas = [sch.DBSchema(schema_nm="public"), sch.DBSchema(schema_nm="{{ env }}")]
+    table_info = make_table_info("public", mention, distinct_value=mention)
+    prompt = await get_tables_prompt(schemas, table_info)
+    assert table_info in prompt

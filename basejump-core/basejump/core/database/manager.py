@@ -5,7 +5,13 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional
 
 import ruamel.yaml
-from jinja2 import Environment, TemplateSyntaxError, meta
+from jinja2 import (
+    Environment,
+    StrictUndefined,
+    TemplateSyntaxError,
+    UndefinedError,
+    meta,
+)
 from sqlalchemy.sql.elements import quoted_name
 
 from basejump.core.common.config.logconfig import set_logging
@@ -19,6 +25,8 @@ from basejump.core.models import schemas as sch
 logger = set_logging(handler_option="stream", name=__name__)
 
 TABLE_PROFILING_TIME_LIMIT = 60 * 60
+# Jinja that is still in a table name after its schema was rendered
+LEFTOVER_JINJA_PATTERN = re.compile(r"\{\{\s*.+?\s*\}\}|\{%.+?%\}", re.DOTALL)
 
 
 class TableManager:
@@ -92,33 +100,82 @@ class TableManager:
         return jinja_str
 
     @classmethod
-    def render_schema_names(cls, text: str, schemas: list[sch.DBSchema]) -> tuple[str, list[str]]:
-        """Render the templated schema names in text, such as table info, and leave the rest of the text as it is.
+    def render_table_names(cls, table_info: str, schemas: list[sch.DBSchema]) -> tuple[str, list[str]]:
+        """Render the templated schema names in the table names of a table's info, and leave the rest as it is.
 
         Table info also holds descriptions, distinct values and other metadata, which may contain jinja syntax such
         as {{ doc("x") }} without being a template. Rendering the whole text would fail on them or drop them, so
-        only the schema names are replaced.
+        the table info is parsed and only its table_name and each column's foreign_key_table_name are rendered.
 
-        Returns the text and the templated schema names found in it that could not be rendered, because the
-        schema has no jinja values or lacks a value for one of its variables.
+        Returns the table info and a description of each table name that still has jinja in it, because its
+        schema lacks a jinja value or is not one of the schemas given.
         """
+        yaml = cls.get_table_info_yaml()
+        # Keeps each table name quoted the way it was, so that only the name itself changes
+        yaml.preserve_quotes = True
+        try:
+            table_dict = yaml.load(table_info)
+        except ruamel.yaml.YAMLError as e:
+            logger.warning("Table info that is not YAML is left as it is: %s", e)
+            return table_info, []
+        if not isinstance(table_dict, dict):
+            return table_info, []
+        names: list[tuple[dict, str]] = [(table_dict, "table_name")]
+        columns = table_dict.get("columns")
+        if isinstance(columns, list):
+            names += [(column, "foreign_key_table_name") for column in columns if isinstance(column, dict)]
         unresolved = []
-        jinja_env = Environment(autoescape=True)
+        changed = False
+        for holder, key in names:
+            name = holder.get(key)
+            if not isinstance(name, str) or ("{{" not in name and "{%" not in name):
+                continue
+            rendered, problems = cls.render_table_name(table_name=name, schemas=schemas)
+            unresolved += problems
+            if rendered != name:
+                # The same string type as before, which is what carries the quoting
+                holder[key] = type(name)(rendered)
+                changed = True
+        if not changed:
+            return table_info, unresolved
+        stream = io.StringIO()
+        yaml.dump(table_dict, stream)
+        return stream.getvalue(), unresolved
+
+    @classmethod
+    def render_table_name(cls, table_name: str, schemas: list[sch.DBSchema]) -> tuple[str, list[str]]:
+        """Render the templated schema name in a table name such as {{ env }}.orders with that schema's jinja values.
+
+        Returns the table name and a description of what kept it from being fully rendered, if anything.
+        """
+        problems = []
+        # A variable without a value is an error rather than an empty string, unless the template handles it
+        # itself, such as with the default filter
+        jinja_env = Environment(autoescape=True, undefined=StrictUndefined)
         # Longest first, so a schema name that contains another schema name is replaced whole
         for schema in sorted(schemas, key=lambda schema: len(schema.schema_nm), reverse=True):
-            if "{{" not in schema.schema_nm:
+            if "{{" not in schema.schema_nm and "{%" not in schema.schema_nm:
                 continue
-            # YAML folds long lines at spaces, so a space in the name may have become a line break
-            pattern = re.compile(r"\s+".join(re.escape(part) for part in schema.schema_nm.split()))
-            if not pattern.search(text):
+            try:
+                # The table name may have been stored with other spacing inside the jinja than the schema has
+                # now, {{env}} for {{ env }}, so the spacing between the jinja tokens is not compared
+                tokens = [value for _, token, value in jinja_env.lex(schema.schema_nm) if token != "whitespace"]
+                pattern = re.compile(r"\s*".join(re.escape(value) for value in tokens))
+                if not pattern.search(table_name):
+                    continue
+                jinja_values = schema.jinja_values or {}
+                cls.sanitize_jinja_schema_input(jinja_values=jinja_values)
+                rendered_schema = jinja_env.from_string(schema.schema_nm).render(**jinja_values)
+            except TemplateSyntaxError:
+                # A schema name that can't be parsed as a template is not one, so it is the schema's real name
                 continue
-            variables = meta.find_undeclared_variables(jinja_env.parse(schema.schema_nm))
-            if not schema.jinja_values or not variables <= set(schema.jinja_values):
-                unresolved.append(schema.schema_nm)
+            except UndefinedError as e:
+                problems.append(f"{table_name}: schema {schema.schema_nm} has no jinja value ({e.message})")
                 continue
-            rendered = cls.render_query_jinja(schema.schema_nm, schemas=[schema])
-            text = pattern.sub(lambda _: rendered, text)
-        return text, unresolved
+            table_name = pattern.sub(lambda _: rendered_schema, table_name)
+        if not problems and LEFTOVER_JINJA_PATTERN.search(table_name):
+            problems.append(f"{table_name}: the jinja is not from a schema of the connection")
+        return table_name, problems
 
     @classmethod
     def get_rendered_schema(cls, schema: sch.DBSchema) -> str:
@@ -243,6 +300,15 @@ class TableManager:
         return table
 
     @staticmethod
+    def get_table_info_yaml() -> ruamel.yaml.YAML:
+        """The YAML instance that table info is written with, and read back with to get the same text again"""
+        yaml = ruamel.yaml.YAML()
+        # Dump to a string with block style
+        yaml.indent(mapping=2, sequence=2, offset=0)  # Adjust indentation if needed
+        yaml.default_flow_style = False  # Set to False to use block style
+        return yaml
+
+    @staticmethod
     def format_table_info(table: sch.SQLTable) -> str:
         # Create a dictionary
         table_dict = table.dict(exclude_none=True, exclude_defaults=True, exclude={"primary_key"})
@@ -270,11 +336,7 @@ class TableManager:
             pass
         # Have columns go last
         table_dict["columns"] = table_dict.pop("columns", None)
-        # Create a YAML instance
-        yaml = ruamel.yaml.YAML()
-        # Dump to a string with block style
-        yaml.indent(mapping=2, sequence=2, offset=0)  # Adjust indentation if needed
-        yaml.default_flow_style = False  # Set to False to use block style
+        yaml = TableManager.get_table_info_yaml()
         stream = io.StringIO()
         yaml.dump(table_dict, stream)
         # Get the string value

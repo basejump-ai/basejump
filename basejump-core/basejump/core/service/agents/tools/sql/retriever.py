@@ -264,13 +264,22 @@ Here is the prompt that needs to be broken out: \n\n\
             return str(e)
         if self.verbose:
             logger.debug("Here are the retrieved tables: %s", tables_str)
-        # Resolve the jinja in templated schema names. Descriptions and other metadata are left as they are, even
-        # when they contain jinja syntax.
-        tables_str, unresolved = TableManager.render_schema_names(text=tables_str, schemas=self.schemas)
+        # Resolve the jinja in the templated schema names of the table names. Descriptions and other metadata are
+        # left as they are, even when they contain jinja syntax.
+        rendered_tables = []
+        unresolved = []
+        for table_info in tables:
+            rendered_table, table_unresolved = TableManager.render_table_names(
+                table_info=table_info, schemas=self.schemas
+            )
+            rendered_tables.append(rendered_table)
+            unresolved += table_unresolved
         if unresolved:
-            logger.warning("These templated schemas have no jinja values to render them: %s", unresolved)
-            # Halt and send the error to the user
+            logger.warning("These table names still have jinja in them after rendering: %s", unresolved)
+            logger.warning("Here are the retrieved tables: %s", tables_str)
+            # A table name the AI can't query is of no use to it, so halt and send the error to the user
             raise Exception(constants.UNRESOLVED_JINJA)
+        tables_str = "\n\n".join(rendered_tables)
         logger.debug("Here are the schemas: %s", self.schemas)
         formatted_prompt = retrieved_sql_tables_prompt(
             inquiry=inquiry,
