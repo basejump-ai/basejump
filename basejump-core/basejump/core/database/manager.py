@@ -92,6 +92,35 @@ class TableManager:
         return jinja_str
 
     @classmethod
+    def render_schema_names(cls, text: str, schemas: list[sch.DBSchema]) -> tuple[str, list[str]]:
+        """Render the templated schema names in text, such as table info, and leave the rest of the text as it is.
+
+        Table info also holds descriptions, distinct values and other metadata, which may contain jinja syntax such
+        as {{ doc("x") }} without being a template. Rendering the whole text would fail on them or drop them, so
+        only the schema names are replaced.
+
+        Returns the text and the templated schema names found in it that could not be rendered, because the
+        schema has no jinja values or lacks a value for one of its variables.
+        """
+        unresolved = []
+        jinja_env = Environment(autoescape=True)
+        # Longest first, so a schema name that contains another schema name is replaced whole
+        for schema in sorted(schemas, key=lambda schema: len(schema.schema_nm), reverse=True):
+            if "{{" not in schema.schema_nm:
+                continue
+            # YAML folds long lines at spaces, so a space in the name may have become a line break
+            pattern = re.compile(r"\s+".join(re.escape(part) for part in schema.schema_nm.split()))
+            if not pattern.search(text):
+                continue
+            variables = meta.find_undeclared_variables(jinja_env.parse(schema.schema_nm))
+            if not schema.jinja_values or not variables <= set(schema.jinja_values):
+                unresolved.append(schema.schema_nm)
+                continue
+            rendered = cls.render_query_jinja(schema.schema_nm, schemas=[schema])
+            text = pattern.sub(lambda _: rendered, text)
+        return text, unresolved
+
+    @classmethod
     def get_rendered_schema(cls, schema: sch.DBSchema) -> str:
         rendered_schema = cls.render_query_jinja(schema.schema_nm, schemas=[schema])
         # HACK: Sometimes the rendered schema is already there, but no jinja values

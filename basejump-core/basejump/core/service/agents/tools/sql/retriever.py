@@ -1,5 +1,4 @@
 import copy
-import re
 import uuid
 
 import redis
@@ -265,15 +264,12 @@ Here is the prompt that needs to be broken out: \n\n\
             return str(e)
         if self.verbose:
             logger.debug("Here are the retrieved tables: %s", tables_str)
-        # Resolve jinja
-        tables_str = await TableManager.arender_query_jinja(jinja_str=tables_str, schemas=self.schemas)
-        # If there is unresolved Jinja, then throw an error
-        pattern = r"\{\{\s*.+?\s*\}\}"
-        jinja_detected = re.findall(pattern, tables_str)
-        if jinja_detected:
-            logger.warning("Here is the detected jinja: %s", jinja_detected)
-            logger.warning("Here are the retrieved tables: %s", tables_str)
-            # If there is jinja, then halt and send error to the user
+        # Resolve the jinja in templated schema names. Descriptions and other metadata are left as they are, even
+        # when they contain jinja syntax.
+        tables_str, unresolved = TableManager.render_schema_names(text=tables_str, schemas=self.schemas)
+        if unresolved:
+            logger.warning("These templated schemas have no jinja values to render them: %s", unresolved)
+            # Halt and send the error to the user
             raise Exception(constants.UNRESOLVED_JINJA)
         logger.debug("Here are the schemas: %s", self.schemas)
         formatted_prompt = retrieved_sql_tables_prompt(
