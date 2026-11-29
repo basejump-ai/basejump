@@ -1,6 +1,15 @@
 # The image the test suite runs in: Python, the dependencies of basejump-core and the test tools.
 # It holds no source code. The checkout is mounted at /work when the tests run (docker-compose.test.yaml), so the
 # image only needs rebuilding when a dependency changes.
+
+# The dependency list is taken out of pyproject.toml in a stage of its own. The main stage copies only the
+# resulting file, and a copy is cached by the file's content. So a change to pyproject.toml that leaves the
+# dependencies as they were, such as a new version number, doesn't reinstall them.
+FROM python:3.11-bookworm AS requirements
+COPY basejump-core/pyproject.toml /deps/pyproject.toml
+RUN python -c "import tomllib; print('\n'.join(tomllib.load(open('/deps/pyproject.toml', 'rb'))['project']['dependencies']))" \
+        > /deps/requirements.txt
+
 # The full image rather than slim, because it comes with git, which the fork step needs
 FROM python:3.11-bookworm
 
@@ -12,11 +21,7 @@ ENV PIP_NO_CACHE_DIR=1 \
 # CPU-only PyTorch first. sentence-transformers would otherwise pull in the much larger build with CUDA.
 RUN pip install torch --index-url https://download.pytorch.org/whl/cpu
 
-# The dependencies are read from pyproject.toml rather than installing the package, so the layers below stay cached
-# until that file changes.
-COPY basejump-core/pyproject.toml /deps/pyproject.toml
-RUN python -c "import tomllib; print('\n'.join(tomllib.load(open('/deps/pyproject.toml', 'rb'))['project']['dependencies']))" \
-        > /deps/requirements.txt
+COPY --from=requirements /deps/requirements.txt /deps/requirements.txt
 
 # basejump-core pins packages from the basejump-llama-index fork, and a pin can be ahead of what is published on
 # PyPI. So wheels for those packages are built from the fork's source at this commit, and pip may take a pinned
