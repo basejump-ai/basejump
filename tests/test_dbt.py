@@ -855,8 +855,9 @@ def test_malformed_manifests_raise_a_dbt_artifact_error(change):
 @pytest.mark.parametrize(
     "source, message",
     [
-        (b"[" * 200000, "isn't valid JSON"),
-        (b'{"a": ' * 200000, "isn't valid JSON"),
+        # Named, because pytest would otherwise print each of these sources in full as the test's name
+        pytest.param(b"[" * 200000, "isn't valid JSON", id="deeply nested arrays"),
+        pytest.param(b'{"a": ' * 200000, "isn't valid JSON", id="deeply nested objects"),
         ("manifest\x00.json", "Couldn't read"),
         (None, "must be given as a path, bytes or parsed JSON, not NoneType"),
         (5, "must be given as a path, bytes or parsed JSON, not int"),
