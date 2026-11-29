@@ -86,8 +86,14 @@ def fake_redis():
     with (
         mock.patch.object(index, "RedisVectorStore", FakeVectorStore),
         mock.patch.object(index, "AICatalog", ai_catalog),
+        # No waiting between embedding attempts
+        mock.patch.object(index, "EMBEDDING_RETRY_SECONDS", 0),
     ):
         yield fake
+
+
+def embedding_mock() -> mock.AsyncMock:
+    return index.AICatalog.return_value.get_embedding_model.return_value.aget_text_embedding
 
 
 def client_table(name: str) -> sch.SQLTable:
@@ -204,11 +210,144 @@ def test_failed_upsert_sets_the_flag(fake_redis):
     assert fake_redis.flag() == ERROR.encode("utf-8")
 
 
-def test_failed_delete_sets_the_flag(fake_redis):
+def test_failed_delete_sets_the_flag_and_upserts_nothing(fake_redis):
     FakeVectorStore.fail_delete = True
-    with pytest.raises(Exception, match="Error when updating Redis index"):
+    with pytest.raises(Exception, match="Error when updating Redis index") as raised:
         update_index(fake_redis)
     assert fake_redis.flag() == ERROR.encode("utf-8")
+    assert FakeVectorStore.flag_during_add == []
+    assert str(raised.value.__cause__) == "delete failed"
+
+
+def test_failed_upsert_chains_its_cause(fake_redis):
+    FakeVectorStore.fail_add = True
+    with pytest.raises(Exception, match="Error when updating Redis index") as raised:
+        update_index(fake_redis)
+    assert str(raised.value.__cause__) == "add failed"
+
+
+def test_failed_upsert_raises_its_own_error_when_flagging_fails(fake_redis):
+    FakeVectorStore.fail_add = True
+    fake_redis.hset = mock.AsyncMock(side_effect=ConnectionError("redis unavailable"))
+    with pytest.raises(Exception, match="Error when updating Redis index"):
+        update_index(fake_redis)
+    fake_redis.hset.assert_awaited_once()
+
+
+def test_cancelled_upsert_sets_the_flag(fake_redis):
+    with mock.patch.object(FakeVectorStore, "async_add", mock.AsyncMock(side_effect=asyncio.CancelledError())):
+        with pytest.raises(asyncio.CancelledError):
+            update_index(fake_redis)
+    assert fake_redis.flag() == ERROR.encode("utf-8")
+
+
+def test_update_failing_before_it_writes_leaves_the_flag_absent(fake_redis):
+    # An update on its own cannot tell whether its tables are committed to Postgres. A caller that indexes before it
+    # commits rolls back on this error, and then the untouched index still matches the stored tables.
+    embedding_mock().side_effect = RuntimeError("embedding service down")
+    with pytest.raises(RuntimeError, match="embedding service down"):
+        update_index(fake_redis)
+    assert fake_redis.flag() is None
+
+
+def test_update_of_no_tables_failing_leaves_the_flag_absent(fake_redis):
+    index.AICatalog.return_value.get_embedding_model.side_effect = RuntimeError("embedding model misconfigured")
+    with pytest.raises(RuntimeError, match="embedding model misconfigured"):
+        asyncio.run(make_indexer().update_index_from_tables(tables=[], redis_client_async=fake_redis))
+    assert fake_redis.flag() is None
+
+
+def test_failed_node_creation_in_index_db_sets_the_flag(fake_redis):
+    # index_db has committed the tables to Postgres by the time it indexes them, so an update that fails before it
+    # writes anything still leaves the index behind the stored tables
+    with mock.patch.object(
+        index.DBTableIndexer, "to_nodes_from_tables", mock.AsyncMock(side_effect=RuntimeError("node creation failed"))
+    ):
+        with pytest.raises(RuntimeError, match="node creation failed"):
+            index_db(fake_redis)
+    assert fake_redis.flag() == ERROR.encode("utf-8")
+
+
+def test_failed_embedding_in_index_db_sets_the_flag(fake_redis):
+    embedding_mock().side_effect = RuntimeError("embedding service down")
+    with pytest.raises(RuntimeError, match="embedding service down"):
+        index_db(fake_redis)
+    assert fake_redis.flag() == ERROR.encode("utf-8")
+    assert FakeVectorStore.flag_during_add == []
+    assert embedding_mock().await_count == index.EMBEDDING_ATTEMPTS
+
+
+def test_failed_embedding_in_index_db_raises_its_own_error_when_flagging_fails(fake_redis):
+    embedding_mock().side_effect = RuntimeError("embedding service down")
+    fake_redis.hset = mock.AsyncMock(side_effect=ConnectionError("redis unavailable"))
+    with pytest.raises(RuntimeError, match="embedding service down"):
+        index_db(fake_redis)
+    fake_redis.hset.assert_awaited_once()
+
+
+def test_cancelled_embedding_in_index_db_sets_the_flag(fake_redis):
+    embedding_mock().side_effect = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        index_db(fake_redis)
+    assert fake_redis.flag() == ERROR.encode("utf-8")
+    # A cancellation is not retried
+    embedding_mock().assert_awaited_once()
+
+
+def test_cancelled_reindex_sets_the_flag(fake_redis):
+    embedding_mock().side_effect = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        reindex(fake_redis, stored_tables=[stored_table("public.orders")])
+    assert fake_redis.flag() == ERROR.encode("utf-8")
+
+
+def test_flag_is_still_written_when_the_caller_is_cancelled_while_flagging(fake_redis):
+    async def scenario() -> None:
+        writing = asyncio.Event()
+        release = asyncio.Event()
+        write_flag = fake_redis.hset
+
+        async def slow_hset(*args):
+            writing.set()
+            await release.wait()
+            return await write_flag(*args)
+
+        fake_redis.hset = slow_hset
+        caller = asyncio.ensure_future(
+            index.flag_index_update_failed(redis_client_async=fake_redis, vector_uuid=VECTOR_UUID)
+        )
+        await writing.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert fake_redis.flag() is None
+        release.set()
+        await asyncio.gather(*index._BACKGROUND_FLAGS)
+
+    asyncio.run(scenario())
+    assert fake_redis.flag() == ERROR.encode("utf-8")
+    assert not index._BACKGROUND_FLAGS
+
+
+def test_embedding_is_tried_again_after_an_error(fake_redis):
+    embedding_mock().side_effect = [RuntimeError("rate limited"), [0.0] * 4]
+    update_index(fake_redis)
+    assert embedding_mock().await_count == 2
+    assert FakeVectorStore.flag_during_add == [None]
+    assert fake_redis.flag() is None
+
+
+def test_embedding_gives_up_after_waiting_longer_each_time(fake_redis):
+    embedding_mock().side_effect = RuntimeError("rate limited")
+    sleep = mock.AsyncMock()
+    with (
+        mock.patch.object(index, "EMBEDDING_RETRY_SECONDS", 1.0),
+        mock.patch.object(index.asyncio, "sleep", sleep),
+        pytest.raises(RuntimeError, match="rate limited"),
+    ):
+        update_index(fake_redis)
+    assert embedding_mock().await_count == index.EMBEDDING_ATTEMPTS == 3
+    assert [call.args[0] for call in sleep.await_args_list] == [1.0, 2.0]
 
 
 def test_later_successful_update_clears_the_flag(fake_redis):

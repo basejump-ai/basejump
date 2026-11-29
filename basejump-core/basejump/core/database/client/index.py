@@ -4,6 +4,7 @@ import asyncio
 import uuid
 from typing import Optional
 
+from llama_index.core.base.embeddings.base import BaseEmbedding
 from llama_index.core.schema import MetadataMode, TextNode
 from llama_index.vector_stores.redis import RedisVectorStore
 from redis.asyncio import Redis as RedisAsync
@@ -23,6 +24,14 @@ from basejump.core.models.ai.catalog import AICatalog
 
 logger = set_logging(handler_option="stream", name=__name__)
 
+# How many times a table's embedding is requested before the update gives up, and how long to wait before the second
+# request. The wait doubles after each failed request.
+EMBEDDING_ATTEMPTS = 3
+EMBEDDING_RETRY_SECONDS = 1.0
+
+# Tasks that flag an index as broken, held here so they are not garbage collected if their caller is cancelled
+_BACKGROUND_FLAGS: set[asyncio.Task] = set()
+
 
 # The DB_INDEX_UPDATE_STATUS_KEY field of the vector_uuid hash flags a database whose vector index may be missing
 # tables because writing to it failed. It holds ERROR_UPDATING_DB_INDEX while flagged and is absent otherwise, so a
@@ -33,6 +42,30 @@ async def mark_index_update_failed(redis_client_async: RedisAsync, vector_uuid: 
         enums.RedisHashKeys.DB_INDEX_UPDATE_STATUS_KEY.value,
         enums.RedisValues.ERROR_UPDATING_DB_INDEX.value,
     )
+
+
+async def _mark_index_update_failed_or_log(redis_client_async: RedisAsync, vector_uuid: uuid.UUID) -> None:
+    try:
+        await mark_index_update_failed(redis_client_async=redis_client_async, vector_uuid=vector_uuid)
+    except Exception:
+        # Logged with its traceback, which names the Redis error
+        logger.exception("Could not flag the index for vector %s as broken", vector_uuid)
+
+
+async def flag_index_update_failed(redis_client_async: RedisAsync, vector_uuid: uuid.UUID) -> None:
+    """Flag the index as broken while another error is being handled.
+
+    A Redis error is logged instead of raised, so the error being handled is the one the caller sees. The flag is
+    written in its own shielded task: this runs while a cancellation is being handled too, and a second cancel of the
+    caller would otherwise stop the write and leave a broken index unflagged. That cancel still propagates from here
+    while the write finishes in the background.
+    """
+    task = asyncio.ensure_future(
+        _mark_index_update_failed_or_log(redis_client_async=redis_client_async, vector_uuid=vector_uuid)
+    )
+    _BACKGROUND_FLAGS.add(task)
+    task.add_done_callback(_BACKGROUND_FLAGS.discard)
+    await asyncio.shield(task)
 
 
 async def clear_index_update_failed(redis_client_async: RedisAsync, vector_uuid: uuid.UUID) -> None:
@@ -112,10 +145,14 @@ class DBTableIndexer:
 
     async def update_index_from_tables(self, tables: list[sch.SQLTable], redis_client_async: RedisAsync) -> None:
         """Create an index with embeddings
-        for the tables in the database"""
+        for the tables in the database
+
+        A failure before anything is written (creating the nodes or embedding them) leaves the index as it was and
+        is not flagged here. Only a caller knows whether the tables it passed are already committed to Postgres, in
+        which case the index is now behind them and the caller has to flag it.
+        """
         # Create the nodes
         # TODO: Move embedding to its own function
-        # logger.debug("Here is the list of tables: %s", tables)
         logger.debug("Creating nodes...")
         nodes = await self.to_nodes_from_tables(tables)
         # Add embedding for each node
@@ -124,8 +161,26 @@ class DBTableIndexer:
         ai_catalog = AICatalog()
         embed_model = ai_catalog.get_embedding_model(model_info=self.embedding_model_info)
         for node in nodes:
-            node.embedding = await embed_model.aget_text_embedding(node.get_content(metadata_mode=MetadataMode.EMBED))
+            node.embedding = await self._embed_with_retry(
+                embed_model=embed_model, text=node.get_content(metadata_mode=MetadataMode.EMBED)
+            )
         await self._update_index(nodes=list(nodes), tables=tables, redis_client_async=redis_client_async)
+
+    @staticmethod
+    async def _embed_with_retry(embed_model: BaseEmbedding, text: str) -> list[float]:
+        """Embed the text, waiting and trying again after an error so that a brief one, such as a rate limit, does
+        not fail the whole index update. The last attempt's error is raised."""
+        delay = EMBEDDING_RETRY_SECONDS
+        for attempt in range(1, EMBEDDING_ATTEMPTS + 1):
+            try:
+                return await embed_model.aget_text_embedding(text)
+            except Exception as e:
+                if attempt == EMBEDDING_ATTEMPTS:
+                    raise
+                logger.warning("Embedding failed and will be tried again after a wait: %s", e)
+            await asyncio.sleep(delay)
+            delay *= 2
+        raise errors.InvariantViolation("At least one embedding attempt is required")
 
     async def _update_index(
         self, nodes: list[TextNode], tables: list[sch.SQLTable], redis_client_async: RedisAsync
@@ -144,16 +199,13 @@ class DBTableIndexer:
             }
         )
         vector_store = RedisVectorStore(redis_client_async=redis_client_async, schema=schema, legacy_filters=True)
-        logger.debug("Deleting overlapping nodes for %s documents...", len(nodes))
-        update_nodes_error = False
+        # A delete or upsert that fails or is cancelled part way may have removed or skipped nodes, so the index is
+        # flagged either way. Nothing is upserted after a failed delete.
         try:
+            logger.debug("Deleting overlapping nodes for %s documents...", len(nodes))
             await vector_store.adelete_nodes(node_ids=[node.node_id for node in nodes])
-        except Exception as e:
-            logger.warning("Deleting threw error: %s", e)
-            update_nodes_error = True
-        logger.debug("Upserting into Redis...")
-        # Find tables to ignore (if any) and omit them
-        try:
+            logger.debug("Upserting into Redis...")
+            # Find tables to ignore (if any) and omit them
             ignore_tables_uuid = [str(table.tbl_uuid) for table in tables if table.ignore]
             final_nodes = [node for node in nodes if node.node_id not in ignore_tables_uuid]
             if final_nodes:
@@ -161,12 +213,14 @@ class DBTableIndexer:
             else:
                 logger.debug("Final nodes is empty")
             logger.info("Finished indexing")
+        except asyncio.CancelledError:
+            logger.warning("Cancelled while updating the Redis index for vector %s", self.vector_uuid)
+            await flag_index_update_failed(redis_client_async=redis_client_async, vector_uuid=self.vector_uuid)
+            raise
         except Exception as e:
-            logger.error("Error in _update_index %s", str(e))
-            update_nodes_error = True
-        if update_nodes_error:
-            await mark_index_update_failed(redis_client_async=redis_client_async, vector_uuid=self.vector_uuid)
-            raise Exception("Error when updating Redis index")
+            logger.exception("Error updating the Redis index for vector %s", self.vector_uuid)
+            await flag_index_update_failed(redis_client_async=redis_client_async, vector_uuid=self.vector_uuid)
+            raise Exception("Error when updating Redis index") from e
         # Cleared only after every node is written, so an index being rebuilt after a failure reads as broken until
         # the rebuild is complete
         await clear_index_update_failed(redis_client_async=redis_client_async, vector_uuid=self.vector_uuid)
@@ -223,7 +277,19 @@ async def index_db(
                 verbose=verbose,
             )
             # Create index
-            await index_db_tables.create_index(tables=tables, redis_client_async=redis_client_async)
+            try:
+                await index_db_tables.create_index(tables=tables, redis_client_async=redis_client_async)
+            except (Exception, asyncio.CancelledError):
+                # upload_table_names committed the tables, so an update that fails or is cancelled at any point,
+                # including before it writes anything, leaves the index behind the stored tables
+                logger.exception(
+                    "Indexing failed after the tables were stored, so the index for vector %s is behind them",
+                    index_db_tables.vector_uuid,
+                )
+                await flag_index_update_failed(
+                    redis_client_async=redis_client_async, vector_uuid=index_db_tables.vector_uuid
+                )
+                raise
             logger.info("Database index was successful")
         except Exception as e:
             await db.rollback()
@@ -297,14 +363,11 @@ async def reindex_db(
                 table_info = TableManager.format_table_info(table=table)
                 table.table_info = table_info
             await index_db_tables.create_index(tables=tables, redis_client_async=redis_client_async)
-    except Exception as e:
+    except (Exception, asyncio.CancelledError) as e:
         logger.error("Error reindexing database: %s", str(e))
-        # A reindex runs because the index is broken or missing, so a failed one leaves it flagged for another try.
-        # Flagging is best effort so that the reindex error, not a Redis error, is what the caller sees.
-        try:
-            await mark_index_update_failed(redis_client_async=redis_client_async, vector_uuid=vector_uuid)
-        except Exception as mark_error:
-            logger.warning(f"Could not flag the index for vector {vector_uuid} as broken: {mark_error}")
+        # A reindex runs because the index is broken, missing or behind the stored tables, so one that fails or is
+        # cancelled leaves it flagged for another try
+        await flag_index_update_failed(redis_client_async=redis_client_async, vector_uuid=vector_uuid)
         raise
     finally:
         await session.close()
