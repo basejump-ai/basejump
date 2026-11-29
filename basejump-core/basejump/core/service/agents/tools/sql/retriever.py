@@ -1,5 +1,4 @@
 import copy
-import re
 import uuid
 
 import redis
@@ -265,16 +264,22 @@ Here is the prompt that needs to be broken out: \n\n\
             return str(e)
         if self.verbose:
             logger.debug("Here are the retrieved tables: %s", tables_str)
-        # Resolve jinja
-        tables_str = await TableManager.arender_query_jinja(jinja_str=tables_str, schemas=self.schemas)
-        # If there is unresolved Jinja, then throw an error
-        pattern = r"\{\{\s*.+?\s*\}\}"
-        jinja_detected = re.findall(pattern, tables_str)
-        if jinja_detected:
-            logger.warning("Here is the detected jinja: %s", jinja_detected)
+        # Resolve the jinja in the templated schema names of the table names. Descriptions and other metadata are
+        # left as they are, even when they contain jinja syntax.
+        rendered_tables = []
+        unresolved = []
+        for table_info in tables:
+            rendered_table, table_unresolved = TableManager.render_table_names(
+                table_info=table_info, schemas=self.schemas
+            )
+            rendered_tables.append(rendered_table)
+            unresolved += table_unresolved
+        if unresolved:
+            logger.warning("These table names still have jinja in them after rendering: %s", unresolved)
             logger.warning("Here are the retrieved tables: %s", tables_str)
-            # If there is jinja, then halt and send error to the user
+            # A table name the AI can't query is of no use to it, so halt and send the error to the user
             raise Exception(constants.UNRESOLVED_JINJA)
+        tables_str = "\n\n".join(rendered_tables)
         logger.debug("Here are the schemas: %s", self.schemas)
         formatted_prompt = retrieved_sql_tables_prompt(
             inquiry=inquiry,
