@@ -113,18 +113,30 @@ class DBTableIndexer:
     async def update_index_from_tables(self, tables: list[sch.SQLTable], redis_client_async: RedisAsync) -> None:
         """Create an index with embeddings
         for the tables in the database"""
-        # Create the nodes
-        # TODO: Move embedding to its own function
-        # logger.debug("Here is the list of tables: %s", tables)
-        logger.debug("Creating nodes...")
-        nodes = await self.to_nodes_from_tables(tables)
-        # Add embedding for each node
-        # TODO: Add progress bar for embedding step
-        logger.debug("Creating node embeddings...")
-        ai_catalog = AICatalog()
-        embed_model = ai_catalog.get_embedding_model(model_info=self.embedding_model_info)
-        for node in nodes:
-            node.embedding = await embed_model.aget_text_embedding(node.get_content(metadata_mode=MetadataMode.EMBED))
+        try:
+            # Create the nodes
+            # TODO: Move embedding to its own function
+            logger.debug("Creating nodes...")
+            nodes = await self.to_nodes_from_tables(tables)
+            # Add embedding for each node
+            # TODO: Add progress bar for embedding step
+            logger.debug("Creating node embeddings...")
+            ai_catalog = AICatalog()
+            embed_model = ai_catalog.get_embedding_model(model_info=self.embedding_model_info)
+            for node in nodes:
+                node.embedding = await embed_model.aget_text_embedding(
+                    node.get_content(metadata_mode=MetadataMode.EMBED)
+                )
+        except Exception as e:
+            # Callers store the tables in Postgres before indexing them, so the index is now behind the stored
+            # tables even though nothing was written to it. Flagging is best effort so that the embedding error,
+            # not a Redis error, is what the caller sees.
+            logger.error("Error embedding tables for the index: %s", str(e))
+            try:
+                await mark_index_update_failed(redis_client_async=redis_client_async, vector_uuid=self.vector_uuid)
+            except Exception as mark_error:
+                logger.warning(f"Could not flag the index for vector {self.vector_uuid} as broken: {mark_error}")
+            raise
         await self._update_index(nodes=list(nodes), tables=tables, redis_client_async=redis_client_async)
 
     async def _update_index(

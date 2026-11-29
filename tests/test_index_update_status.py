@@ -211,6 +211,27 @@ def test_failed_delete_sets_the_flag(fake_redis):
     assert fake_redis.flag() == ERROR.encode("utf-8")
 
 
+def test_failed_embedding_sets_the_flag(fake_redis):
+    # Callers store the tables in Postgres before indexing them, so an update that fails before it writes anything
+    # still leaves the index behind the stored tables
+    with mock.patch.object(
+        index.DBTableIndexer, "to_nodes_from_tables", mock.AsyncMock(side_effect=RuntimeError("embedding failed"))
+    ):
+        with pytest.raises(RuntimeError, match="embedding failed"):
+            update_index(fake_redis)
+    assert fake_redis.flag() == ERROR.encode("utf-8")
+
+
+def test_failed_embedding_in_index_db_sets_the_flag(fake_redis):
+    index.AICatalog.return_value.get_embedding_model.return_value.aget_text_embedding.side_effect = RuntimeError(
+        "embedding service down"
+    )
+    with pytest.raises(RuntimeError, match="embedding service down"):
+        index_db(fake_redis)
+    assert fake_redis.flag() == ERROR.encode("utf-8")
+    assert FakeVectorStore.flag_during_add == []
+
+
 def test_later_successful_update_clears_the_flag(fake_redis):
     FakeVectorStore.fail_add = True
     with pytest.raises(Exception):
