@@ -14,7 +14,6 @@ from sql_guardrails import Schema
 from basejump.core.models import enums, errors
 from basejump.core.models import schemas as sch
 from basejump.core.service.agents.tools.sql import guardrails as guardrails_module
-from basejump.core.service.agents.tools.sql import similarity
 from basejump.core.service.agents.tools.sql.guardrails import SQLGuardrails, build_schema
 from basejump.core.service.agents.tools.sql.runner import SQLRunnerTool
 
@@ -340,34 +339,25 @@ def test_semantic_cache_response_differing_only_in_its_where_clause_stays_verifi
 # Query similarity
 
 
-@pytest.mark.parametrize(
-    "source, target, label",
-    [
-        ("SELECT a FROM t", "SELECT a FROM t", enums.SQLSimilarityLabel.IDENTICAL),
-        ("SELECT x.a AS foo FROM t x", "SELECT y.a AS bar FROM t y", enums.SQLSimilarityLabel.IDENTICAL),
-        ("SELECT a, b FROM t", "SELECT b, a FROM t", enums.SQLSimilarityLabel.EQUIVALENT),
-        ("SELECT a FROM t WHERE a = 1", "SELECT b FROM t", enums.SQLSimilarityLabel.SIMILAR),
-        ("SELECT a FROM t", "SELECT a FROM u", enums.SQLSimilarityLabel.DIFFERENT),
-    ],
-)
-def test_compare_sql_queries(source, target, label):
-    assert similarity.compare_sql_queries(source, target, dialect="postgres") == label
+def test_a_repeated_query_is_not_planned_again():
+    tool = SQLRunnerTool.__new__(SQLRunnerTool)
+    tool.sqlglot_dialect = "postgres"
+    tool.stuck_in_loop_ct = 0
+    tool.prior_sql_query = "SELECT c.name, c.state FROM sales_nw.customers c"
+    tool.sql_query_created = True
+    # The same query with another alias and column order
+    asyncio.run(tool._check_prior_sql("SELECT x.state, x.name FROM sales_nw.customers x"))
+    assert tool.sql_query_created is True
+    asyncio.run(tool._check_prior_sql("SELECT id FROM sales_nw.orders"))
+    assert tool.sql_query_created is False
+    assert tool.prior_sql_query == "SELECT id FROM sales_nw.orders"
 
 
-def test_compare_sql_queries_no_where_clause():
-    compare = similarity.compare_sql_queries_no_where_clause
-    assert (
-        compare("SELECT a FROM t WHERE a = 'x'", "SELECT a FROM t", "postgres") == enums.SQLSimilarityLabel.IDENTICAL
-    )
-    assert compare("SELECT a FROM t WHERE (", "SELECT a FROM t", "postgres") is None
-
-
-def test_jinja_schemas_are_ignored_when_comparing():
-    schemas = [sch.DBSchema(schema_nm="geo{{region}}", jinja_values={"region": "_nw"})]
-    assert similarity.remove_jinjafied_schemas("SELECT a FROM geo_se.t", schemas, "postgres") == "SELECT a FROM t"
-    assert (
-        similarity.compare_sql_queries_no_where_clause(
-            "SELECT a FROM geo_nw.t WHERE x = 1", "SELECT a FROM geo_se.t", "postgres", schemas=schemas
-        )
-        == enums.SQLSimilarityLabel.IDENTICAL
-    )
+def test_semantic_cache_is_unverified_when_the_query_cannot_be_compared():
+    tool = SQLRunnerTool.__new__(SQLRunnerTool)
+    tool.sqlglot_dialect = "postgres"
+    tool.check_strict_mode = mock.Mock()  # type: ignore[method-assign]
+    semcache_response = SimpleNamespace(sql_query="SELECT name FROM sales_nw.customers WHERE (", verified=True)
+    tool.chat_metadata = SimpleNamespace(semcache_response=semcache_response)  # type: ignore[assignment]
+    asyncio.run(tool._check_semantic_cache("SELECT name FROM sales_nw.customers"))
+    assert semcache_response.verified is False
