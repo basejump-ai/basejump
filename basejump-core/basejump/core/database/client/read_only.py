@@ -18,11 +18,11 @@ from sqlglot.tokens import TokenType
 from basejump.core.models import enums, errors
 
 # Root node types that are queries. Parenthesised queries (exp.Subquery) are unwrapped before this check.
-_QUERY_ROOT_TYPES: tuple[type[exp.Expression], ...] = (exp.Select, exp.SetOperation)
+_QUERY_ROOT_TYPES: tuple[type[exp.Expr], ...] = (exp.Select, exp.SetOperation)
 
 # Nodes that write data, change the schema, change session or transaction state, or that sqlglot could not
 # understand (exp.Command). Any of these anywhere in the tree rejects the query.
-_FORBIDDEN_NODE_TYPES: tuple[type[exp.Expression], ...] = (
+_FORBIDDEN_NODE_TYPES: tuple[type[exp.Expr], ...] = (
     exp.DML,  # INSERT, UPDATE, DELETE, MERGE, COPY
     exp.DDL,  # CREATE and friends
     exp.Insert,
@@ -149,7 +149,7 @@ _FORBIDDEN_FUNCTIONS = frozenset(
 )
 
 
-def _parse(sql_query: str, sqlglot_dialect: str) -> list[exp.Expression]:
+def _parse(sql_query: str, sqlglot_dialect: str) -> list[exp.Expr]:
     try:
         statements = sqlglot.parse(sql_query, dialect=sqlglot_dialect)
     except (sqlglot_errors.ParseError, sqlglot_errors.TokenError) as e:
@@ -208,7 +208,7 @@ def _function_name(node: exp.Func) -> str:
     return node.sql_name().lower()
 
 
-def _is_snowflake_nextval(node: exp.Expression) -> bool:
+def _is_snowflake_nextval(node: exp.Expr) -> bool:
     """Whether the node is Snowflake's seq.NEXTVAL, which advances a sequence but parses as a column."""
     if isinstance(node, exp.Column):
         return bool(node.table) and node.name.lower() == "nextval"
@@ -217,7 +217,7 @@ def _is_snowflake_nextval(node: exp.Expression) -> bool:
     return False
 
 
-def ensure_read_only_sql(sql_query: str, sqlglot_dialect: str) -> exp.Expression:
+def ensure_read_only_sql(sql_query: str, sqlglot_dialect: str) -> exp.Expr:
     """Raise errors.ReadOnlySQLError unless sql_query is exactly one read-only query.
 
     Returns the parsed query so callers can reuse it.
@@ -247,7 +247,7 @@ def ensure_read_only_sql(sql_query: str, sqlglot_dialect: str) -> exp.Expression
     return statement
 
 
-def ensure_read_only_client_sql(sql_query: str, database_type: Optional[enums.DatabaseType]) -> exp.Expression:
+def ensure_read_only_client_sql(sql_query: str, database_type: Optional[enums.DatabaseType]) -> exp.Expr:
     """Raise errors.ReadOnlySQLError unless sql_query is exactly one read-only query for this database type."""
     sqlglot_dialect = enums.DB_TYPE_TO_SQLGLOT_DIALECT_LKUP.get(database_type)  # type: ignore[arg-type]
     if sqlglot_dialect is None:
