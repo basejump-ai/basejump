@@ -1,5 +1,9 @@
 SQL_EXEC_TOOL_NM_PREFIX = "run_sql"
 SQL_TABLES_TOOL_NM_PREFIX = "get_sql_tables"
+# NOTE: The fake AI finds the tool above by its prefix, so the names of the tools below must not start with it
+LIST_TABLES_TOOL_NM_PREFIX = "list_tables"
+SEARCH_TABLES_TOOL_NM_PREFIX = "search_tables"
+TABLE_SCHEMAS_TOOL_NM_PREFIX = "get_table_schemas"
 VIS_TOOL_NM = "plot_tool"
 DOCS_TOOL_NM = "docs_tool"
 DBT_CODE_TOOL_NM_PREFIX = "get_dbt_code"
@@ -48,6 +52,18 @@ Ask your admin to update your database connections to include jinja values for a
 
 def get_sql_tables_tool_nm(conn_id: int) -> str:
     return f"{SQL_TABLES_TOOL_NM_PREFIX}_{conn_id}"
+
+
+def get_list_tables_tool_nm(conn_id: int) -> str:
+    return f"{LIST_TABLES_TOOL_NM_PREFIX}_{conn_id}"
+
+
+def get_search_tables_tool_nm(conn_id: int) -> str:
+    return f"{SEARCH_TABLES_TOOL_NM_PREFIX}_{conn_id}"
+
+
+def get_table_schemas_tool_nm(conn_id: int) -> str:
+    return f"{TABLE_SCHEMAS_TOOL_NM_PREFIX}_{conn_id}"
 
 
 def get_sql_execution_tool_nm(conn_id: int) -> str:

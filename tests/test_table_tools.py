@@ -1,0 +1,1054 @@
+"""The table tools of the AI: list the tables, search them and get their columns by name.
+
+The tools only ever show the tables a connection is permitted to use. These tests need no Postgres, Redis or model:
+the permitted tables are plain data, the vector store is an in-memory stand-in that filters as the Redis one does,
+the embedding model counts words, and the table info read from Redis by name comes from a dict.
+"""
+
+import json
+import math
+import re
+import uuid
+import zlib
+from types import SimpleNamespace
+from typing import Any, Optional
+from unittest import mock
+
+import pytest
+import redis
+from llama_index.core import VectorStoreIndex
+from llama_index.core.base.embeddings.base import BaseEmbedding
+from llama_index.core.callbacks import CallbackManager, TokenCountingHandler
+from llama_index.core.schema import TextNode
+from llama_index.core.vector_stores import FilterOperator
+from llama_index.core.vector_stores.types import (
+    BasePydanticVectorStore,
+    VectorStoreQuery,
+    VectorStoreQueryResult,
+)
+
+from basejump.core.database.manager import TableManager
+from basejump.core.database.vector import utils as vector_utils
+from basejump.core.models import constants, enums, errors
+from basejump.core.models import schemas as sch
+from basejump.core.models.ai.catalog import AICatalog
+from basejump.core.service.agents import utils as agent_utils
+from basejump.core.service.agents.tools.sql import retriever, table_catalog
+from basejump.core.service.agents.tools.sql.retriever import TableRetrieverTool
+from basejump.core.service.agents.tools.sql.table_catalog import (
+    CatalogTable,
+    TableFamily,
+)
+
+CONN_ID = 7
+DB_UUID = uuid.uuid4()
+CLIENT_UUID = uuid.uuid4()
+OTHER_DB_UUID = uuid.uuid4()
+VECTOR_UUID = uuid.uuid4()
+FLAG = enums.RedisHashKeys.DB_INDEX_UPDATE_STATUS_KEY.value
+
+LIST_TOOL = f"list_tables_{CONN_ID}"
+SEARCH_TOOL = f"search_tables_{CONN_ID}"
+SCHEMAS_TOOL = f"get_table_schemas_{CONN_ID}"
+
+# Every table in the index of the database. The connection is only permitted to use some of them.
+INDEXED = {
+    "sales.orders": "Customer orders with totals",
+    "sales.customers": "People who buy things",
+    "sales.refunds": "Money returned to customers",
+    "hr.salaries": "Employee salaries and bonuses",
+    "hr.employees": "Employee names and titles",
+    "web.events_20210101": "Website click events",
+    "web.events_20210102": "Website click events",
+    "web.events_20210103": "Website click events",
+    "web.sessions_2021": "Website visitor sessions",
+}
+NOT_PERMITTED = ["hr.salaries", "hr.employees"]
+PERMITTED = [name for name in INDEXED if name not in NOT_PERMITTED]
+DESCRIPTIONS = {"sales.orders": "One row per order", "web.events_20210101": "Raw click events"}
+
+
+# === Stand-ins ===
+
+
+class WordEmbedding(BaseEmbedding):
+    """Embeds text as counts of its words, so that texts sharing words are similar"""
+
+    dims: int = 256
+
+    def _embed(self, text: str) -> list[float]:
+        vector = [0.0] * self.dims
+        for word in re.findall(r"[a-z]+", text.lower()):
+            vector[zlib.crc32(word.encode()) % self.dims] += 1.0
+        return vector
+
+    def _get_query_embedding(self, query: str) -> list[float]:
+        return self._embed(query)
+
+    async def _aget_query_embedding(self, query: str) -> list[float]:
+        return self._embed(query)
+
+    def _get_text_embedding(self, text: str) -> list[float]:
+        return self._embed(text)
+
+
+def cosine(a: list[float], b: list[float]) -> float:
+    norm = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(x * x for x in b))
+    return sum(x * y for x, y in zip(a, b)) / norm if norm else 0.0
+
+
+class RedisLikeVectorStore(BasePydanticVectorStore):
+    """An in-memory vector store that filters as the Redis one does with legacy filters.
+
+    The IN filters of a key are alternatives, every other filter must match, and values match in any case, as the
+    tag fields of Redis do. Each query is recorded.
+    """
+
+    stores_text: bool = True
+    nodes: list = []
+    queries: list = []
+    error: Optional[Any] = None
+
+    @property
+    def client(self) -> Any:
+        return None
+
+    def add(self, nodes, **kwargs) -> list[str]:
+        self.nodes.extend(nodes)
+        return [node.node_id for node in nodes]
+
+    def delete(self, ref_doc_id: str, **kwargs) -> None:
+        pass
+
+    def query(self, query: VectorStoreQuery, **kwargs) -> VectorStoreQueryResult:
+        self.queries.append(query)
+        if self.error is not None:
+            raise self.error
+        alternatives: dict[str, set[str]] = {}
+        required: dict[str, str] = {}
+        for metadata_filter in query.filters.legacy_filters() if query.filters else []:
+            if metadata_filter.operator == FilterOperator.IN:
+                alternatives.setdefault(metadata_filter.key, set()).add(str(metadata_filter.value).lower())
+            else:
+                required[metadata_filter.key] = str(metadata_filter.value).lower()
+        matches = []
+        for node in self.nodes:
+            metadata = {key: str(value).lower() for key, value in node.metadata.items()}
+            if any(metadata.get(key) != value for key, value in required.items()):
+                continue
+            if any(metadata.get(key) not in values for key, values in alternatives.items()):
+                continue
+            matches.append((cosine(query.query_embedding or [], node.embedding), node))
+        matches.sort(key=lambda match: match[0], reverse=True)
+        top = matches[: query.similarity_top_k]
+        return VectorStoreQueryResult(
+            nodes=[node for _, node in top],
+            similarities=[score for score, _ in top],
+            ids=[node.node_id for _, node in top],
+        )
+
+    async def aquery(self, query: VectorStoreQuery, **kwargs) -> VectorStoreQueryResult:
+        return self.query(query, **kwargs)
+
+
+class FakeRedis:
+    """Only what the index update flag uses"""
+
+    def __init__(self):
+        self.hashes: dict[str, dict[str, bytes]] = {}
+
+    async def hget(self, name, key):
+        return self.hashes.get(name, {}).get(key)
+
+
+def table_info(name: str, description: str = "") -> str:
+    schema_nm = name.rpartition(".")[0]
+    table = sch.SQLTable(
+        table_name=name,
+        full_table_name=name,
+        table_schema=schema_nm,
+        context_str=description or None,
+        columns=[
+            sch.SQLTableColumn(
+                column_name="customer_id",
+                column_type="INTEGER",
+                foreign_key_table_name=f"{schema_nm}.customers",
+                foreign_key_column_name="id",
+            )
+        ],
+    )
+    return TableManager.format_table_info(table)
+
+
+def index_node(name: str, text: str, embed_model: BaseEmbedding, db_uuid: uuid.UUID = DB_UUID) -> TextNode:
+    return TextNode(
+        text=text,
+        id_=str(uuid.uuid4()),
+        embedding=embed_model.get_text_embedding(text),
+        metadata={
+            "name": name,
+            "db_uuid": str(db_uuid),
+            "client_uuid": str(CLIENT_UUID),
+            "vector_type": enums.VectorSourceType.TABLE.value,
+            "table_info": table_info(name),
+        },
+    )
+
+
+def catalog(names: list[str], descriptions: Optional[dict[str, str]] = None) -> list[CatalogTable]:
+    descriptions = descriptions or {}
+    return [CatalogTable(name=name, stored_name=name, description=descriptions.get(name)) for name in names]
+
+
+class Harness:
+    """A table retriever tool over the indexed tables, of which the connection is permitted to use some"""
+
+    def __init__(
+        self,
+        permitted: Optional[list[str]] = None,
+        schemas: Optional[list[sch.DBSchema]] = None,
+        indexed: Optional[dict[str, str]] = None,
+        descriptions: Optional[dict[str, str]] = None,
+    ):
+        self.token_counter = TokenCountingHandler()
+        self.embed_model = WordEmbedding(callback_manager=CallbackManager([self.token_counter]))
+        self.store = RedisLikeVectorStore(nodes=[], queries=[])
+        indexed = INDEXED if indexed is None else indexed
+        self.store.add([index_node(name, text, self.embed_model) for name, text in indexed.items()])
+        # A table of another database in the same index, which the database filter keeps out
+        self.store.add(
+            [index_node("sales.orders_archive", "Customer orders", self.embed_model, db_uuid=OTHER_DB_UUID)]
+        )
+        # Only the embeddings made by the tools are counted
+        self.token_counter.reset_counts()
+        self.table_info = {name: table_info(name) for name in indexed}
+        self.fetches: list[dict] = []
+        self.redis = FakeRedis()
+
+        tool: Any = object.__new__(TableRetrieverTool)
+        tool.schemas = schemas or []
+        tool.verbose = False
+        tool.llm = mock.MagicMock()
+        tool.client_conn_params = SimpleNamespace(database_type=SimpleNamespace(value="postgres"))
+        tool.conn_id = CONN_ID
+        tool.db_id = 1
+        tool.use_docs = False
+        tool.service_context = SimpleNamespace(redis_client_async=self.redis)
+        tool.vector_uuid = VECTOR_UUID
+        tool.vector_db_uuid = DB_UUID
+        tool.vector_client_uuid = CLIENT_UUID
+        tool.table_index_name = "idx"
+        tool.table_index = VectorStoreIndex.from_vector_store(
+            self.store, embed_model=self.embed_model, callback_manager=self.embed_model.callback_manager
+        )
+        descriptions = DESCRIPTIONS if descriptions is None else descriptions
+        tool.catalog_tables = tool.to_catalog_tables(
+            tables=[(name, descriptions.get(name)) for name in (PERMITTED if permitted is None else permitted)]
+        )
+        self.tool: TableRetrieverTool = tool
+
+    async def get_table_info_by_name(self, **kwargs) -> dict[str, str]:
+        self.fetches.append(kwargs)
+        return {name: self.table_info[name] for name in kwargs["table_names"] if name in self.table_info}
+
+    async def get_table_schemas(self, tables) -> str:
+        with (
+            mock.patch.object(retriever, "get_table_info_by_name", self.get_table_info_by_name),
+            mock.patch("basejump.core.service.agents.tools.utils.update_llm_tokens", mock.AsyncMock()),
+        ):
+            return await self.tool.get_table_schemas(tables=tables)
+
+    def flag_index_update_failed(self) -> None:
+        self.redis.hashes[str(VECTOR_UUID)] = {FLAG: enums.RedisValues.ERROR_UPDATING_DB_INDEX.value.encode("utf-8")}
+
+
+def search_sections(output: str) -> dict[str, list[str]]:
+    """The result lines of each query in the output of the search tool"""
+    sections: dict[str, list[str]] = {}
+    for block in output.split("\n\n"):
+        lines = block.split("\n")
+        if lines[0].startswith("Query: "):
+            sections[lines[0].removeprefix("Query: ")] = lines[1:]
+    return sections
+
+
+def searched_names(store: RedisLikeVectorStore) -> set[str]:
+    """The table names the last query of the vector store was restricted to"""
+    return {
+        str(metadata_filter.value)
+        for metadata_filter in store.queries[-1].filters.filters
+        if metadata_filter.key == "name"
+    }
+
+
+# === Catalog: families ===
+
+
+def test_tables_with_a_shared_prefix_and_numeric_suffix_collapse_into_a_family():
+    names = [f"web.events_202101{day:02d}" for day in range(1, 32)] + ["web.pages"]
+    items = table_catalog.group_tables(catalog(names))
+    assert [item.name for item in items] == ["web.events_*", "web.pages"]
+    family = items[0]
+    assert isinstance(family, TableFamily)
+    assert len(family.members) == 31
+    assert table_catalog.format_catalog_item(family) == (
+        "web.events_* (31 tables, events_20210101 ... events_20210131)"
+    )
+
+
+def test_family_members_are_ordered_by_number():
+    items = table_catalog.group_tables(catalog(["s.t_10000", "s.t_9999", "s.t_100000"]))
+    assert isinstance(items[0], TableFamily)
+    assert [member.name for member in items[0].members] == ["s.t_9999", "s.t_10000", "s.t_100000"]
+
+
+def test_family_of_two_lists_both_members():
+    items = table_catalog.group_tables(catalog(["s.t_2020", "s.t_2021"]))
+    assert table_catalog.format_catalog_item(items[0]) == "s.t_* (2 tables, t_2020, t_2021)"
+
+
+def test_numeric_suffix_without_siblings_stays_a_table():
+    items = table_catalog.group_tables(catalog(["web.sessions_2021", "web.pages"]))
+    assert [item.name for item in items] == ["web.pages", "web.sessions_2021"]
+    assert all(isinstance(item, CatalogTable) for item in items)
+
+
+def test_tables_alike_in_different_schemas_are_not_a_family():
+    items = table_catalog.group_tables(catalog(["a.events_20210101", "b.events_20210102"]))
+    assert [item.name for item in items] == ["a.events_20210101", "b.events_20210102"]
+
+
+@pytest.mark.parametrize("names", [["s.v1", "s.v2"], ["s.t_123", "s.t_456"], ["s.20210101", "s.20210102"]])
+def test_short_numbers_and_all_digit_names_are_not_a_family(names):
+    assert [item.name for item in table_catalog.group_tables(catalog(names))] == names
+
+
+def test_tables_without_a_schema_form_a_family():
+    items = table_catalog.group_tables(catalog(["events_20210101", "events_20210102"]))
+    assert [item.name for item in items] == ["events_*"]
+
+
+# === Catalog: rendering ===
+
+
+def test_catalog_lists_sorted_tables_with_descriptions_on_the_same_line():
+    tables = catalog(["sales.orders", "hr.staff", "sales.Customers"], {"sales.orders": "One row\n  per order.  "})
+    assert table_catalog.render_catalog(tables).split("\n") == [
+        "3 tables, one per line:",
+        "hr.staff",
+        "sales.Customers",
+        "sales.orders - One row per order.",
+    ]
+
+
+def test_catalog_trims_long_descriptions():
+    line = table_catalog.render_catalog(catalog(["s.t"], {"s.t": "word " * 100})).split("\n")[1]
+    description = line.removeprefix("s.t - ")
+    assert len(description) <= table_catalog.MAX_DESCRIPTION_CHARS
+    assert description.endswith("...")
+
+
+def test_catalog_shows_a_family_as_one_line_with_a_description():
+    names = ["web.events_20210101", "web.events_20210102", "web.events_20210103"]
+    lines = table_catalog.render_catalog(catalog(names, {"web.events_20210102": "Click events"})).split("\n")
+    assert lines[0].startswith("3 tables, one per line (tables that differ only by a trailing number")
+    assert lines[1:] == ["web.events_* (3 tables, events_20210101 ... events_20210103) - Click events"]
+
+
+def test_catalog_schema_filter_is_exact_and_ignores_case():
+    tables = catalog(["sales.orders", "sales_eu.orders", "hr.staff"])
+    assert table_catalog.render_catalog(tables, schema_name=" SALES ").split("\n")[1:] == ["sales.orders"]
+
+
+def test_catalog_name_contains_filter_ignores_case():
+    tables = catalog(["sales.orders", "sales.order_items", "hr.staff"])
+    lines = table_catalog.render_catalog(tables, name_contains="ORDER").split("\n")
+    assert lines == ["2 tables matching name_contains=ORDER, one per line:", "sales.order_items", "sales.orders"]
+
+
+def test_catalog_filters_combine():
+    tables = catalog(["sales.orders", "archive.orders", "sales.customers"])
+    lines = table_catalog.render_catalog(tables, schema_name="sales", name_contains="ord").split("\n")
+    assert lines[1:] == ["sales.orders"]
+
+
+def test_catalog_filter_leaving_one_member_of_a_family_shows_it_as_a_table():
+    tables = catalog(["web.events_20210101", "web.events_20210102"])
+    assert table_catalog.render_catalog(tables, name_contains="0102").split("\n")[1:] == ["web.events_20210102"]
+
+
+def test_catalog_with_no_match_names_the_schemas():
+    output = table_catalog.render_catalog(catalog(["sales.orders", "hr.staff"]), schema_name="nope", search_tool="s_1")
+    assert output == (
+        "No tables found matching schema_name=nope. The schemas are: hr, sales. "
+        "Call again with other filters or use s_1 to search for tables by meaning."
+    )
+
+
+def test_catalog_over_the_token_budget_is_summarized_by_schema():
+    tables = catalog([f"sales.table_{idx}_x" for idx in range(300)] + [f"hr.table_{idx}_x" for idx in range(200)])
+    full = table_catalog.render_catalog(tables)
+    assert len(full.split("\n")) == 501
+    budget = table_catalog.estimate_tokens(full)
+    assert table_catalog.render_catalog(tables, token_budget=budget) == full
+    summary = table_catalog.render_catalog(tables, token_budget=budget - 1, search_tool="search_tables_1")
+    assert summary.split("\n") == [
+        "500 tables is too many to list. Here is the number of tables in each schema:",
+        "hr: 200 tables",
+        "sales: 300 tables",
+        "Call again with schema_name and/or name_contains to list fewer tables or use search_tables_1 to search "
+        "for tables by meaning.",
+    ]
+    # A filter that brings the catalog under the budget lists the tables
+    filtered = table_catalog.render_catalog(tables, schema_name="hr", token_budget=budget - 1)
+    assert len(filtered.split("\n")) == 201
+
+
+def test_default_token_budget_is_about_fifteen_thousand_tokens():
+    assert table_catalog.CATALOG_TOKEN_BUDGET == 15_000
+    assert table_catalog.estimate_tokens("a" * 400) == 100
+
+
+# === Catalog: matching names ===
+
+
+def test_names_are_matched_in_any_case_in_the_order_asked_for_without_duplicates():
+    tables = catalog(["Sales.Orders", "sales.customers"])
+    found, not_found = table_catalog.resolve_table_names(
+        ["SALES.CUSTOMERS", " sales.orders ", "Sales.Orders", "sales.nope", ""], tables
+    )
+    assert [item.name for item in found] == ["sales.customers", "Sales.Orders"]
+    assert not_found == ["sales.nope"]
+
+
+def test_family_name_matches_the_family_and_a_made_up_wildcard_matches_nothing():
+    tables = catalog(["web.events_20210101", "web.events_20210102", "web.pages"])
+    found, not_found = table_catalog.resolve_table_names(["WEB.EVENTS_*", "web.*", "web.pa*"], tables)
+    assert [item.name for item in found] == ["web.events_*"]
+    assert isinstance(found[0], TableFamily)
+    assert not_found == ["web.*", "web.pa*"]
+
+
+# === List tool ===
+
+
+async def test_list_tool_shows_only_permitted_tables():
+    harness = Harness()
+    output = await harness.tool.list_tables()
+    assert output.split("\n")[1:] == [
+        "sales.customers",
+        "sales.orders - One row per order",
+        "sales.refunds",
+        "web.events_* (3 tables, events_20210101 ... events_20210103) - Raw click events",
+        "web.sessions_2021",
+    ]
+    assert "hr" not in output
+
+
+@pytest.mark.parametrize("kwargs", [{"schema_name": "hr"}, {"name_contains": "salaries"}, {"name_contains": "hr."}])
+async def test_list_tool_filters_cannot_reach_a_table_that_is_not_permitted(kwargs):
+    output = await Harness().tool.list_tables(**kwargs)
+    assert output.startswith("No tables found")
+    assert "hr" not in output.replace(str(kwargs), "").replace("schema_name=hr", "").replace("name_contains=hr.", "")
+    assert "salaries" not in output.replace("name_contains=salaries", "")
+    assert "employees" not in output
+
+
+async def test_list_tool_summary_counts_only_permitted_tables(monkeypatch):
+    monkeypatch.setattr(table_catalog, "CATALOG_TOKEN_BUDGET", 1)
+    output = await Harness().tool.list_tables()
+    assert output.split("\n")[:3] == [
+        "7 tables is too many to list. Here is the number of tables in each schema:",
+        "sales: 3 tables",
+        "web: 4 tables",
+    ]
+    assert "hr" not in output
+    assert SEARCH_TOOL in output
+
+
+async def test_list_tool_renders_templated_schema_names():
+    schema = sch.DBSchema(schema_nm="{{ env }}", jinja_values={"env": "prod"})
+    harness = Harness(permitted=["{{ env }}.orders", "public.users"], schemas=[schema])
+    output = await harness.tool.list_tables()
+    assert output.split("\n")[1:] == ["prod.orders", "public.users"]
+    assert (await harness.tool.list_tables(schema_name="PROD")).split("\n")[1:] == ["prod.orders"]
+
+
+async def test_list_tool_halts_on_a_schema_without_jinja_values():
+    schema = sch.DBSchema(schema_nm="{{ env }}")
+    harness = Harness(permitted=["{{ env }}.orders", "public.users"], schemas=[schema])
+    with pytest.raises(Exception, match=re.escape(constants.UNRESOLVED_JINJA)):
+        await harness.tool.list_tables()
+    # Tables that can be queried are still listed when the others are filtered out
+    assert (await harness.tool.list_tables(schema_name="public")).split("\n")[1:] == ["public.users"]
+
+
+# === Search tool ===
+
+
+async def test_search_returns_ranked_tables_with_scores_for_each_query():
+    harness = Harness()
+    output = await harness.tool.search_tables(queries=["customer orders", "website click events"])
+    sections = search_sections(output)
+    assert list(sections) == ["customer orders", "website click events"]
+    assert sections["customer orders"][0].startswith("1. sales.orders (score ")
+    assert sections["customer orders"][0].endswith(" - One row per order")
+    assert sections["website click events"][0].startswith("1. web.events_2021010")
+    for lines in sections.values():
+        scores = [float(re.search(r"\(score (-?\d\.\d{3})\)", line).group(1)) for line in lines]  # type: ignore
+        assert len(scores) == len(PERMITTED)
+        assert scores == sorted(scores, reverse=True)
+    # Names and scores only: no columns
+    assert "customer_id" not in output
+    assert output.endswith(f"Use {SCHEMAS_TOOL} to get the columns of the tables you pick.")
+
+
+async def test_search_score_is_the_similarity_rounded_to_three_decimals():
+    harness = Harness()
+    query = "customer orders with totals and more"
+    line = search_sections(await harness.tool.search_tables(queries=[query], top_k=1))[query][0]
+    expected = cosine(harness.embed_model._embed(query), harness.embed_model._embed(INDEXED["sales.orders"]))
+    assert line == f"1. sales.orders (score {expected:.3f}) - One row per order"
+    assert 0 < expected < 1
+
+
+async def test_search_does_not_apply_the_relevance_threshold():
+    harness = Harness()
+    lines = search_sections(await harness.tool.search_tables(queries=["zebra"]))["zebra"]
+    assert len(lines) == len(PERMITTED)
+    assert all("(score 0.000)" in line for line in lines)
+
+
+async def test_search_never_returns_a_table_that_is_not_permitted():
+    harness = Harness()
+    output = await harness.tool.search_tables(queries=["employee salaries and bonuses", "employee names"], top_k=30)
+    assert "hr." not in output
+    assert "sales.orders_archive" not in output
+    assert searched_names(harness.store) == set(PERMITTED)
+    for lines in search_sections(output).values():
+        assert len(lines) == len(PERMITTED)
+
+
+async def test_search_tables_argument_cannot_widen_the_permitted_tables():
+    harness = Harness()
+    output = await harness.tool.search_tables(
+        queries=["employee salaries and bonuses"], tables=["hr.salaries", "SALES.ORDERS", "sales.nope"]
+    )
+    assert searched_names(harness.store) == {"sales.orders"}
+    lines = search_sections(output)["employee salaries and bonuses"]
+    assert len(lines) == 1 and lines[0].startswith("1. sales.orders (score ")
+    assert "Not found (unknown or not permitted): hr.salaries, sales.nope" in output.split("\n\n")
+    assert "bonuses" not in output.replace("Query: employee salaries and bonuses", "")
+
+
+async def test_search_with_only_tables_that_are_not_permitted_searches_nothing():
+    harness = Harness()
+    output = await harness.tool.search_tables(queries=["salaries"], tables=["hr.salaries", "hr.employees"])
+    assert harness.store.queries == []
+    assert harness.token_counter.embedding_token_counts == []
+    assert output.split("\n") == [
+        f"There are no tables to search with those arguments. Use {LIST_TOOL} to see them.",
+        "Not found (unknown or not permitted): hr.salaries, hr.employees",
+    ]
+
+
+async def test_search_schema_argument_cannot_reach_a_schema_that_is_not_permitted():
+    harness = Harness()
+    output = await harness.tool.search_tables(queries=["salaries"], schema_name="hr")
+    assert harness.store.queries == []
+    assert output == f"There are no tables to search with those arguments. Use {LIST_TOOL} to see them."
+
+
+async def test_search_drops_a_table_the_index_matches_in_another_case():
+    indexed = {**INDEXED, "SALES.ORDERS": "Customer orders with totals"}
+    harness = Harness(indexed=indexed)
+    output = await harness.tool.search_tables(queries=["customer orders with totals"], top_k=30)
+    assert "SALES.ORDERS" not in output
+    assert "1. sales.orders" in output
+
+
+async def test_search_schema_argument_restricts_the_search():
+    harness = Harness()
+    output = await harness.tool.search_tables(queries=["customer orders"], schema_name="WEB")
+    assert searched_names(harness.store) == {name for name in PERMITTED if name.startswith("web.")}
+    assert all(" web." in line for line in search_sections(output)["customer orders"])
+
+
+async def test_search_tables_argument_with_a_family_searches_its_members():
+    harness = Harness()
+    await harness.tool.search_tables(queries=["click events"], tables=["web.events_*"])
+    assert searched_names(harness.store) == {"web.events_20210101", "web.events_20210102", "web.events_20210103"}
+
+
+@pytest.mark.parametrize("top_k, used, noted", [(0, 1, True), (-5, 1, True), (3, 3, False), (500, 30, True)])
+async def test_search_clamps_top_k(top_k, used, noted):
+    harness = Harness()
+    output = await harness.tool.search_tables(queries=["orders"], top_k=top_k)
+    assert harness.store.queries[-1].similarity_top_k == used
+    assert len(search_sections(output)["orders"]) == min(used, len(PERMITTED))
+    assert (f"top_k must be from 1 to 30, so {used} was used." in output) is noted
+
+
+async def test_search_default_top_k_is_ten():
+    harness = Harness()
+    await harness.tool.search_tables(queries=["orders"])
+    assert harness.store.queries[-1].similarity_top_k == 10
+
+
+async def test_search_uses_the_first_five_queries_and_says_so():
+    harness = Harness()
+    queries = [f"query {word}" for word in ["one", "two", "three", "four", "five", "six", "seven"]]
+    output = await harness.tool.search_tables(queries=queries, top_k=1)
+    assert list(search_sections(output)) == queries[:5]
+    assert len(harness.store.queries) == 5
+    assert "Only the first 5 of the 7 queries were searched. Call again with the rest." in output
+
+
+@pytest.mark.parametrize("queries", [[], ["", "  "], None])
+async def test_search_without_queries_asks_for_one(queries):
+    harness = Harness()
+    output = await harness.tool.search_tables(queries=queries)
+    assert output.startswith("No queries given.")
+    assert harness.store.queries == []
+
+
+async def test_search_accepts_a_single_query_that_is_not_in_a_list():
+    harness = Harness()
+    output = await harness.tool.search_tables(queries="customer orders", top_k=1)  # type: ignore[arg-type]
+    assert list(search_sections(output)) == ["customer orders"]
+
+
+async def test_search_records_an_embedding_for_each_query():
+    harness = Harness()
+    await harness.tool.search_tables(queries=["orders", "customers", "refunds"])
+    assert len(harness.token_counter.embedding_token_counts) == 3
+
+
+async def test_search_refuses_an_index_whose_last_update_failed():
+    harness = Harness()
+    harness.flag_index_update_failed()
+    with pytest.raises(errors.SQLIndexError, match=constants.REINDEXING_DB_ERROR_MSG):
+        await harness.tool.search_tables(queries=["orders"])
+    assert harness.store.queries == []
+
+
+@pytest.mark.parametrize(
+    "error", [redis.exceptions.ResponseError("idx: no such index"), ValueError(retriever.NO_DOCS)]
+)
+async def test_search_asks_for_a_reindex_when_the_index_is_missing_or_empty(error):
+    harness = Harness()
+    harness.store.error = error
+    with pytest.raises(errors.SQLIndexError, match=constants.REINDEXING_DB_ERROR_MSG):
+        await harness.tool.search_tables(queries=["orders"])
+
+
+async def test_search_raises_other_errors_as_they_are():
+    harness = Harness()
+    harness.store.error = RuntimeError("boom")
+    with pytest.raises(RuntimeError, match="boom"):
+        await harness.tool.search_tables(queries=["orders"])
+
+
+async def test_search_renders_templated_schema_names():
+    schema = sch.DBSchema(schema_nm="{{ env }}", jinja_values={"env": "prod"})
+    harness = Harness(
+        permitted=["{{ env }}.orders"], schemas=[schema], indexed={"{{ env }}.orders": "Customer orders"}
+    )
+    output = await harness.tool.search_tables(queries=["orders"], tables=["prod.orders"])
+    assert searched_names(harness.store) == {"{{ env }}.orders"}
+    assert search_sections(output)["orders"][0].startswith("1. prod.orders (score ")
+
+
+# === Get table schemas tool ===
+
+
+async def test_get_table_schemas_matches_names_in_any_case():
+    harness = Harness()
+    output = await harness.get_table_schemas(["SALES.ORDERS", "Sales.Customers"])
+    assert harness.fetches[0]["table_names"] == ["sales.orders", "sales.customers"]
+    assert harness.table_info["sales.orders"] in output
+    assert harness.table_info["sales.customers"] in output
+    assert output.index("table_name: sales.orders") < output.index("table_name: sales.customers")
+
+
+async def test_get_table_schemas_gives_the_guidance_of_get_sql_tables():
+    harness = Harness()
+    output = await harness.get_table_schemas(["sales.orders"])
+    assert output.startswith("Here are the SQL tables you asked for.\n")
+    assert "- Pay attention to which column is in which table." in output
+    assert f"Option 2: Run your SQL query using the following tool: run_sql_{CONN_ID}" in output
+    assert "{" not in output.replace(harness.table_info["sales.orders"], "")
+
+
+async def test_get_table_schemas_looks_tables_up_in_the_index_of_the_database():
+    harness = Harness()
+    await harness.get_table_schemas(["sales.orders"])
+    fetch = harness.fetches[0]
+    assert (fetch["index_name"], fetch["db_uuid"], fetch["client_uuid"]) == ("idx", DB_UUID, CLIENT_UUID)
+    assert fetch["redis_client_async"] is harness.redis
+
+
+async def test_get_table_schemas_reports_unknown_and_not_permitted_tables_as_not_found():
+    harness = Harness()
+    output = await harness.get_table_schemas(["hr.salaries", "sales.orders", "sales.nope", "HR.EMPLOYEES"])
+    assert harness.fetches[0]["table_names"] == ["sales.orders"]
+    assert output.split("\n")[0] == (
+        f"Not found (unknown or not permitted): hr.salaries, sales.nope, HR.EMPLOYEES. "
+        f"Use {LIST_TOOL} to see the full table names."
+    )
+    assert harness.table_info["sales.orders"] in output
+    assert harness.table_info["hr.salaries"] not in output
+    assert "table_name: hr." not in output
+
+
+async def test_get_table_schemas_of_only_tables_that_are_not_permitted_reads_nothing():
+    harness = Harness()
+    output = await harness.get_table_schemas(["hr.salaries"])
+    assert harness.fetches == []
+    assert output.split("\n") == [
+        "No table columns to return.",
+        f"Not found (unknown or not permitted): hr.salaries. Use {LIST_TOOL} to see the full table names.",
+    ]
+
+
+async def test_get_table_schemas_of_a_family_returns_one_member_and_the_names_of_all():
+    harness = Harness()
+    output = await harness.get_table_schemas(["web.events_*"])
+    assert harness.fetches[0]["table_names"] == ["web.events_20210101"]
+    assert harness.table_info["web.events_20210101"].rstrip() in output
+    assert "table_name: web.events_20210102" not in output
+    assert (
+        "# web.events_* is 3 tables with the columns of web.events_20210101 above: "
+        "web.events_20210101, web.events_20210102, web.events_20210103"
+    ) in output
+
+
+async def test_get_table_schemas_family_name_cannot_reach_tables_that_are_not_permitted():
+    indexed = {**INDEXED, "hr.pay_20210101": "Pay", "hr.pay_20210102": "Pay"}
+    harness = Harness(indexed=indexed)
+    output = await harness.get_table_schemas(["hr.pay_*", "hr.*", "*"])
+    assert harness.fetches == []
+    assert "hr.pay_2021" not in output
+    assert "Not found (unknown or not permitted): hr.pay_*, hr.*, *." in output
+
+
+async def test_get_table_schemas_reports_a_table_missing_from_the_index():
+    indexed = {name: text for name, text in INDEXED.items() if name != "sales.refunds"}
+    harness = Harness(indexed=indexed)
+    output = await harness.get_table_schemas(["sales.refunds", "sales.orders"])
+    assert output.split("\n")[0].startswith("No columns are stored for: sales.refunds. ")
+    assert harness.table_info["sales.orders"] in output
+    assert (await harness.get_table_schemas(["sales.refunds"])).startswith("No table columns to return.\n")
+
+
+async def test_get_table_schemas_renders_templated_schema_names():
+    schema = sch.DBSchema(schema_nm="{{ env }}", jinja_values={"env": "prod"})
+    harness = Harness(
+        permitted=["{{ env }}.orders"], schemas=[schema], indexed={"{{ env }}.orders": "Customer orders"}
+    )
+    for name in ["prod.orders", "PROD.ORDERS", "{{ env }}.orders"]:
+        output = await harness.get_table_schemas([name])
+        assert harness.fetches[-1]["table_names"] == ["{{ env }}.orders"]
+        assert "{{ env }}" not in output
+        assert harness.table_info["{{ env }}.orders"].replace("{{ env }}", "prod") in output
+
+
+async def test_get_table_schemas_halts_on_a_schema_without_jinja_values():
+    schema = sch.DBSchema(schema_nm="{{ env }}")
+    harness = Harness(
+        permitted=["{{ env }}.orders"], schemas=[schema], indexed={"{{ env }}.orders": "Customer orders"}
+    )
+    with pytest.raises(Exception, match=re.escape(constants.UNRESOLVED_JINJA)):
+        await harness.get_table_schemas(["{{ env }}.orders"])
+
+
+async def test_get_table_schemas_returns_twenty_tables_and_says_which_were_left_out():
+    names = [f"big.table_{chr(ord('a') + idx)}" for idx in range(25)]
+    harness = Harness(permitted=names, indexed={name: "A table" for name in names})
+    output = await harness.get_table_schemas(names)
+    assert harness.fetches[0]["table_names"] == names[:20]
+    assert output.count("table_name: big.table_") == 20
+    assert output.split("\n")[0] == "Only the first 20 of the 25 tables were looked up. Call again with the rest."
+
+
+@pytest.mark.parametrize("tables", [[], [" "], None])
+async def test_get_table_schemas_without_tables_asks_for_them(tables):
+    harness = Harness()
+    assert (await harness.get_table_schemas(tables)).startswith("No tables given.")
+    assert harness.fetches == []
+
+
+async def test_get_table_schemas_refuses_an_index_whose_last_update_failed():
+    harness = Harness()
+    harness.flag_index_update_failed()
+    with pytest.raises(errors.SQLIndexError, match=constants.REINDEXING_DB_ERROR_MSG):
+        await harness.get_table_schemas(["sales.orders"])
+    assert harness.fetches == []
+
+
+async def test_get_table_schemas_asks_for_a_reindex_when_the_index_is_missing():
+    harness = Harness()
+    error = redis.exceptions.ResponseError("idx: no such index")
+    with (
+        mock.patch.object(retriever, "get_table_info_by_name", mock.AsyncMock(side_effect=error)),
+        mock.patch("basejump.core.service.agents.tools.utils.update_llm_tokens", mock.AsyncMock()),
+        pytest.raises(errors.SQLIndexError, match=constants.REINDEXING_DB_ERROR_MSG),
+    ):
+        await harness.tool.get_table_schemas(tables=["sales.orders"])
+
+
+# === Reading table info from Redis by name ===
+
+
+class FakeSearchRedis:
+    """Returns the stored documents a page at a time, as FT.SEARCH does"""
+
+    def __init__(self, docs: list[dict]):
+        self.docs = docs
+        self.calls: list[tuple[str, str, int, int]] = []
+
+    def ft(self, index_name: str):
+        outer = self
+
+        class Search:
+            async def search(self, query):
+                start, num = query._offset, query._num
+                outer.calls.append((index_name, query.query_string(), start, num))
+                page = outer.docs[start : start + num]
+                docs = [SimpleNamespace(_node_content=json.dumps({"metadata": metadata})) for metadata in page]
+                return SimpleNamespace(docs=docs, total=len(outer.docs))
+
+        return Search()
+
+
+async def get_by_name(fake: FakeSearchRedis, names: list[str]) -> dict[str, str]:
+    return await vector_utils.get_table_info_by_name(
+        index_name="idx", table_names=names, db_uuid=DB_UUID, client_uuid=CLIENT_UUID, redis_client_async=fake  # type: ignore[arg-type]
+    )
+
+
+async def test_table_info_by_name_filters_on_names_database_client_and_vector_type():
+    fake = FakeSearchRedis([{"name": "sales.orders", "table_info": "orders info"}])
+    assert await get_by_name(fake, ["sales.orders", "my schema.t-1"]) == {"sales.orders": "orders info"}
+    index_name, query_string, start, num = fake.calls[0]
+    escaped_db_uuid = str(DB_UUID).replace("-", "\\-")
+    escaped_client_uuid = str(CLIENT_UUID).replace("-", "\\-")
+    assert index_name == "idx"
+    assert query_string == (
+        "(@name:{sales\\.orders|my\\ schema\\.t\\-1}) "
+        f"(@db_uuid:{{{escaped_db_uuid}}}) (@client_uuid:{{{escaped_client_uuid}}}) (@vector_type:{{TABLE}})"
+    )
+    assert (start, num) == (0, 10)
+
+
+async def test_table_info_by_name_reads_every_page():
+    names = [f"s.t{idx}" for idx in range(20)]
+    # More documents than names, as when the index matches a name in another case as well
+    docs = [{"name": name, "table_info": f"info {name}"} for name in names]
+    docs += [{"name": name.upper(), "table_info": "other"} for name in names[:5]]
+    fake = FakeSearchRedis(docs)
+    assert await get_by_name(fake, names) == {name: f"info {name}" for name in names}
+    assert [(start, num) for _, _, start, num in fake.calls] == [(0, 20), (20, 20)]
+
+
+async def test_table_info_by_name_leaves_out_tables_that_were_not_asked_for():
+    fake = FakeSearchRedis(
+        [
+            {"name": "SALES.ORDERS", "table_info": "other table"},
+            {"name": "sales.orders", "table_info": "orders info"},
+            {"name": "sales.empty"},
+        ]
+    )
+    assert await get_by_name(fake, ["sales.orders", "sales.empty", "sales.missing"]) == {"sales.orders": "orders info"}
+
+
+async def test_table_info_by_name_of_no_tables_does_not_search():
+    fake = FakeSearchRedis([])
+    assert await get_by_name(fake, []) == {}
+    assert fake.calls == []
+
+
+# === get_tools ===
+
+
+class FakeSession:
+    def __init__(self):
+        self.commits = 0
+
+    async def commit(self):
+        self.commits += 1
+
+
+def db_table(name: str, context: Optional[str] = None, ignore: bool = False) -> SimpleNamespace:
+    return SimpleNamespace(table_name=name, tbl_uuid=uuid.uuid4(), context=context, ignore=ignore)
+
+
+class ToolsHarness:
+    """A table retriever tool set up by get_tools, with the database lookups replaced"""
+
+    def __init__(self, monkeypatch, demo: Optional[SimpleNamespace] = None, index_name: Optional[str] = "idx"):
+        self.conn_table_calls = 0
+        self.session = FakeSession()
+        self.store = RedisLikeVectorStore(nodes=[], queries=[])
+        self.token_counter = TokenCountingHandler()
+        callback_manager = CallbackManager([self.token_counter])
+        embed_model = WordEmbedding()
+        self.store.add([index_node(name, text, embed_model) for name, text in INDEXED.items()])
+
+        async def get_vector_connection_from_id(db, vector_id):
+            return SimpleNamespace(
+                vector_uuid=VECTOR_UUID,
+                vector_database_vendor=enums.VectorVendorType.REDIS,
+                vector_datasource_type=enums.VectorSourceType.TABLE,
+                index_name=index_name,
+            )
+
+        async def get_demo_tbl_info(db, vector_id):
+            return demo
+
+        async def get_conn_tables(db, conn_id):
+            self.conn_table_calls += 1
+            assert conn_id == CONN_ID
+            return [db_table(name, DESCRIPTIONS.get(name)) for name in PERMITTED]
+
+        monkeypatch.setattr(retriever.crud_connection, "get_vector_connection_from_id", get_vector_connection_from_id)
+        monkeypatch.setattr(retriever.crud_connection, "get_demo_tbl_info", get_demo_tbl_info)
+        monkeypatch.setattr(retriever.crud_table, "get_conn_tables", get_conn_tables)
+        monkeypatch.setattr(
+            AICatalog, "get_embedding_model", lambda self, model_info: WordEmbedding(callback_manager=callback_manager)
+        )
+        monkeypatch.setattr(vector_utils, "get_redis_vector_store", lambda **kwargs: self.store)
+        sql_tool_context = SimpleNamespace(
+            service_context=SimpleNamespace(embedding_model_info=None, redis_client_async=FakeRedis()),
+            client_conn_params=SimpleNamespace(
+                schemas=[], data_source_desc="The shop.", database_type=SimpleNamespace(value="postgres")
+            ),
+            conn_id=CONN_ID,
+            db_id=1,
+            vector_id=5,
+            db_uuid=DB_UUID,
+            verbose=False,
+        )
+        prompt_metadata = SimpleNamespace(client_id=3, client_uuid=CLIENT_UUID, callback_manager=callback_manager)
+        self.tool = TableRetrieverTool(
+            db=self.session,  # type: ignore[arg-type]
+            llm=mock.MagicMock(),
+            sql_tool_context=sql_tool_context,  # type: ignore[arg-type]
+            prompt_metadata=prompt_metadata,  # type: ignore[arg-type]
+        )
+
+
+async def test_get_tools_returns_the_four_table_tools(monkeypatch):
+    harness = ToolsHarness(monkeypatch)
+    tools = await harness.tool.get_tools()
+    assert [tool.metadata.name for tool in tools] == [
+        f"get_sql_tables_{CONN_ID}",
+        LIST_TOOL,
+        SEARCH_TOOL,
+        SCHEMAS_TOOL,
+    ]
+    assert [tool.metadata.name for tool in tools] == [
+        constants.get_sql_tables_tool_nm(conn_id=CONN_ID),
+        constants.get_list_tables_tool_nm(conn_id=CONN_ID),
+        constants.get_search_tables_tool_nm(conn_id=CONN_ID),
+        constants.get_table_schemas_tool_nm(conn_id=CONN_ID),
+    ]
+    # The permitted tables are read once, and the transaction is closed before the tools are called
+    assert harness.conn_table_calls == 1
+    assert harness.session.commits == 1
+    assert [(table.name, table.description) for table in harness.tool.catalog_tables] == [
+        (name, DESCRIPTIONS.get(name)) for name in PERMITTED
+    ]
+    assert str(tools[0].metadata.description).endswith(
+        "Here is a description of the SQL database connection: The shop."
+    )
+
+
+async def test_only_one_tool_name_starts_with_the_prefix_of_get_sql_tables(monkeypatch):
+    """The fake AI and the parsing of thoughts find get_sql_tables by its prefix"""
+    tools = await ToolsHarness(monkeypatch).tool.get_tools()
+    names = [str(tool.metadata.name) for tool in tools]
+    assert [name for name in names if constants.SQL_TABLES_TOOL_NM_PREFIX in name] == [f"get_sql_tables_{CONN_ID}"]
+    assert not [name for name in names if constants.SQL_EXEC_TOOL_NM_PREFIX in name]
+    for name in names:
+        assert agent_utils.parse_message(f"I will call {name} now") == []
+
+
+async def test_tool_arguments_are_lists_and_optional_filters(monkeypatch):
+    tools = {tool.metadata.name: tool for tool in await ToolsHarness(monkeypatch).tool.get_tools()}
+    list_params = tools[LIST_TOOL].metadata.get_parameters_dict()
+    assert set(list_params["properties"]) == {"schema_name", "name_contains"}
+    assert "required" not in list_params
+    search_params = tools[SEARCH_TOOL].metadata.get_parameters_dict()
+    assert search_params["required"] == ["queries"]
+    assert search_params["properties"]["queries"] == {"items": {"type": "string"}, "title": "Queries", "type": "array"}
+    assert search_params["properties"]["top_k"]["default"] == 10
+    assert set(search_params["properties"]) == {"queries", "top_k", "tables", "schema_name"}
+    schemas_params = tools[SCHEMAS_TOOL].metadata.get_parameters_dict()
+    assert schemas_params["required"] == ["tables"]
+    assert schemas_params["properties"]["tables"]["type"] == "array"
+
+
+async def test_tools_from_get_tools_only_show_permitted_tables(monkeypatch):
+    harness = ToolsHarness(monkeypatch)
+    tools = {tool.metadata.name: tool for tool in await harness.tool.get_tools()}
+
+    listed = str((await tools[LIST_TOOL].acall()).content)
+    assert "sales.orders - One row per order" in listed and "hr." not in listed
+
+    searched = str((await tools[SEARCH_TOOL].acall(queries=["employee salaries"], tables=["hr.salaries"])).content)
+    assert "hr.salaries" not in searched.replace("Not found (unknown or not permitted): hr.salaries", "")
+    searched = str((await tools[SEARCH_TOOL].acall(queries=["employee salaries and bonuses"], top_k=30)).content)
+    assert "hr." not in searched and "1. " in searched
+    # The query embeddings are recorded for the conversation
+    assert len(harness.token_counter.embedding_token_counts) == 1
+
+    fetched: list[dict] = []
+
+    async def get_table_info_by_name(**kwargs):
+        fetched.append(kwargs)
+        return {name: table_info(name) for name in kwargs["table_names"]}
+
+    monkeypatch.setattr(retriever, "get_table_info_by_name", get_table_info_by_name)
+    monkeypatch.setattr(retriever.tool_utils, "update_llm_tokens", mock.AsyncMock())
+    schemas = str((await tools[SCHEMAS_TOOL].acall(tables=["hr.salaries", "sales.orders"])).content)
+    assert fetched[0]["table_names"] == ["sales.orders"]
+    assert "table_name: sales.orders" in schemas and "table_name: hr." not in schemas
+
+
+async def test_get_sql_tables_points_to_the_other_tools(monkeypatch):
+    harness = ToolsHarness(monkeypatch)
+    tools = {tool.metadata.name: tool for tool in await harness.tool.get_tools()}
+    monkeypatch.setattr(retriever.tool_utils, "update_llm_tokens", mock.AsyncMock())
+    output = str((await tools[f"get_sql_tables_{CONN_ID}"].acall(inquiry="customer orders with totals")).content)
+    assert output.startswith("Here are the SQL tables relevant to your following inquiry")
+    assert "table_name: sales.orders" in output and "table_name: hr." not in output
+    assert output.endswith(
+        f"If a table you need is missing, use {LIST_TOOL} to see the names of all tables or {SEARCH_TOOL} to search "
+        f"for tables, then {SCHEMAS_TOOL} to get their columns."
+    )
+
+
+async def test_demo_connection_uses_the_demo_database_in_the_demo_clients_index(monkeypatch):
+    demo_db_uuid, demo_client_uuid = uuid.uuid4(), uuid.uuid4()
+    demo = SimpleNamespace(demo_db_uuid=demo_db_uuid, demo_client_id=205, demo_client_uuid=demo_client_uuid)
+    harness = ToolsHarness(monkeypatch, demo=demo, index_name=None)
+    tools = {tool.metadata.name: tool for tool in await harness.tool.get_tools()}
+
+    await tools[SEARCH_TOOL].acall(queries=["orders"], tables=["sales.orders"])
+    filters = {(f.key, f.value) for f in harness.store.queries[-1].filters.filters}
+    assert filters == {
+        ("name", "sales.orders"),
+        ("db_uuid", str(demo_db_uuid)),
+        ("client_uuid", str(demo_client_uuid)),
+        ("vector_type", enums.VectorSourceType.TABLE.value),
+    }
+
+    fetch = mock.AsyncMock(return_value={"sales.orders": table_info("sales.orders")})
+    monkeypatch.setattr(retriever, "get_table_info_by_name", fetch)
+    monkeypatch.setattr(retriever.tool_utils, "update_llm_tokens", mock.AsyncMock())
+    await tools[SCHEMAS_TOOL].acall(tables=["sales.orders"])
+    assert fetch.await_args is not None
+    kwargs = fetch.await_args.kwargs
+    assert (kwargs["db_uuid"], kwargs["client_uuid"]) == (demo_db_uuid, demo_client_uuid)
+    assert kwargs["index_name"] == vector_utils.get_index_name(client_id=205)

@@ -1,0 +1,194 @@
+"""The catalog of the tables a connection may use, as plain data, and the text the AI is shown of it.
+
+Nothing here touches a database or a vector index: the table retriever tool loads the tables and passes them in.
+"""
+
+import re
+from dataclasses import dataclass
+from typing import Optional, Sequence, Union
+
+# About 4 characters per token. A catalog larger than this is summarized by schema instead of listed.
+CATALOG_TOKEN_BUDGET = 15_000
+CHARS_PER_TOKEN = 4
+MAX_DESCRIPTION_CHARS = 200
+# Tables named alike except for a trailing run of this many digits or more are date or number shards of one table
+FAMILY_SUFFIX_PATTERN = re.compile(r"^(.*\D)(\d{4,})$")
+FAMILY_WILDCARD = "*"
+
+
+@dataclass(frozen=True)
+class CatalogTable:
+    """A table the connection is permitted to use"""
+
+    # The full table name the AI sees and queries, with the jinja of a templated schema rendered
+    name: str
+    # The full table name as it is stored in the database and in the vector index
+    stored_name: str
+    description: Optional[str] = None
+    # The name still has jinja in it after rendering, so the AI can't query it
+    unresolved_jinja: bool = False
+
+    @property
+    def schema_name(self) -> str:
+        return self.name.rpartition(".")[0]
+
+    @property
+    def short_name(self) -> str:
+        return self.name.rpartition(".")[2]
+
+
+@dataclass(frozen=True)
+class TableFamily:
+    """Tables of one schema whose names differ only by a trailing number, such as EVENTS_20210107"""
+
+    # The shared part of the full table names followed by the wildcard, such as ANALYTICS.EVENTS_*
+    name: str
+    # In the order of their numbers
+    members: tuple[CatalogTable, ...]
+
+
+CatalogItem = Union[CatalogTable, TableFamily]
+
+
+def estimate_tokens(text: str) -> int:
+    return len(text) // CHARS_PER_TOKEN
+
+
+def group_tables(tables: Sequence[CatalogTable]) -> list[CatalogItem]:
+    """Collapse each family of two or more tables into one item, and sort the items by name.
+
+    A table with a numeric suffix and no siblings stays a table.
+    """
+    shards: dict[tuple[str, str], list[tuple[int, CatalogTable]]] = {}
+    for table in tables:
+        match = FAMILY_SUFFIX_PATTERN.match(table.short_name)
+        if match:
+            shards.setdefault((table.schema_name, match.group(1)), []).append((int(match.group(2)), table))
+    items: list[CatalogItem] = []
+    in_family: set[str] = set()
+    for (schema_name, prefix), numbered in shards.items():
+        if len(numbered) < 2:
+            continue
+        members = tuple(table for _, table in sorted(numbered, key=lambda pair: (pair[0], pair[1].name)))
+        family_name = f"{schema_name}.{prefix}" if schema_name else prefix
+        items.append(TableFamily(name=family_name + FAMILY_WILDCARD, members=members))
+        in_family.update(table.name for table in members)
+    items += [table for table in tables if table.name not in in_family]
+    return sorted(items, key=lambda item: (item.name.lower(), item.name))
+
+
+def filter_tables(
+    tables: Sequence[CatalogTable], schema_name: Optional[str] = None, name_contains: Optional[str] = None
+) -> list[CatalogTable]:
+    """The tables in the schema (exact name, any case) whose full names contain the text (any case)"""
+    filtered = list(tables)
+    if schema_name and schema_name.strip():
+        schema_lowered = schema_name.strip().lower()
+        filtered = [table for table in filtered if table.schema_name.lower() == schema_lowered]
+    if name_contains and name_contains.strip():
+        text_lowered = name_contains.strip().lower()
+        filtered = [table for table in filtered if text_lowered in table.name.lower()]
+    return filtered
+
+
+def resolve_table_names(names: Sequence[str], tables: Sequence[CatalogTable]) -> tuple[list[CatalogItem], list[str]]:
+    """Match names given by the AI to the tables of the catalog, ignoring case.
+
+    A name ending in the wildcard is matched to the family of that name. Returns the matches in the order asked
+    for, without duplicates, and the names that match nothing. Only tables of the catalog can be matched, so a
+    table the connection is not permitted to use is not found.
+    """
+    by_name: dict[str, CatalogTable] = {}
+    for table in tables:
+        by_name.setdefault(table.stored_name.lower(), table)
+    for table in tables:
+        # The rendered name is the one the AI is shown, so it wins over a stored name that reads the same
+        by_name[table.name.lower()] = table
+    families = {item.name.lower(): item for item in group_tables(tables) if isinstance(item, TableFamily)}
+    found: list[CatalogItem] = []
+    not_found: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        cleaned = str(name).strip()
+        if not cleaned:
+            continue
+        match: Optional[CatalogItem]
+        if cleaned.endswith(FAMILY_WILDCARD):
+            match = families.get(cleaned.lower())
+        else:
+            match = by_name.get(cleaned.lower())
+        if match is None:
+            if cleaned not in not_found:
+                not_found.append(cleaned)
+        elif match.name not in seen:
+            seen.add(match.name)
+            found.append(match)
+    return found, not_found
+
+
+def format_description(description: Optional[str]) -> str:
+    """The description on a single line, cut to the most characters a catalog line gives it"""
+    if not description:
+        return ""
+    single_line = " ".join(description.split())
+    if len(single_line) > MAX_DESCRIPTION_CHARS:
+        single_line = single_line[: MAX_DESCRIPTION_CHARS - 3].rstrip() + "..."
+    return single_line
+
+
+def format_catalog_item(item: CatalogItem) -> str:
+    if isinstance(item, CatalogTable):
+        line = item.name
+        description = format_description(item.description)
+    else:
+        first, last = item.members[0].short_name, item.members[-1].short_name
+        separator = ", " if len(item.members) == 2 else " ... "
+        line = f"{item.name} ({len(item.members)} tables, {first}{separator}{last})"
+        description = next(
+            (format_description(member.description) for member in item.members if member.description), ""
+        )
+    return f"{line} - {description}" if description else line
+
+
+def render_catalog(
+    tables: Sequence[CatalogTable],
+    schema_name: Optional[str] = None,
+    name_contains: Optional[str] = None,
+    token_budget: int = CATALOG_TOKEN_BUDGET,
+    search_tool: Optional[str] = None,
+) -> str:
+    """The catalog as one line per table or family of tables.
+
+    A catalog over the token budget is not listed. A table count for each schema is returned instead, for the AI to
+    pick what to narrow the catalog down to.
+    """
+    filters = []
+    if schema_name and schema_name.strip():
+        filters.append(f"schema_name={schema_name.strip()}")
+    if name_contains and name_contains.strip():
+        filters.append(f"name_contains={name_contains.strip()}")
+    filters_text = f" matching {', '.join(filters)}" if filters else ""
+    search_text = f" or use {search_tool} to search for tables by meaning" if search_tool else ""
+    filtered = filter_tables(tables=tables, schema_name=schema_name, name_contains=name_contains)
+    if not filtered:
+        if not filters:
+            return "There are no tables."
+        schema_names = sorted({table.schema_name for table in tables if table.schema_name}, key=str.lower)
+        schemas_text = f" The schemas are: {', '.join(schema_names)}." if schema_names else ""
+        return f"No tables found{filters_text}.{schemas_text} Call again with other filters{search_text}."
+    items = group_tables(filtered)
+    table_ct = f"{len(filtered)} table{'s' if len(filtered) != 1 else ''}"
+    header = f"{table_ct}{filters_text}, one per line"
+    if any(isinstance(item, TableFamily) for item in items):
+        header += " (tables that differ only by a trailing number are shown as one line ending in *)"
+    catalog = "\n".join([header + ":"] + [format_catalog_item(item) for item in items])
+    if estimate_tokens(catalog) <= token_budget:
+        return catalog
+    schema_cts: dict[str, int] = {}
+    for table in filtered:
+        schema_cts[table.schema_name] = schema_cts.get(table.schema_name, 0) + 1
+    summary = [f"{table_ct}{filters_text} is too many to list. Here is the number of tables in each schema:"]
+    for schema, count in sorted(schema_cts.items(), key=lambda pair: pair[0].lower()):
+        summary.append(f"{schema or '(no schema)'}: {count} table{'s' if count != 1 else ''}")
+    summary.append(f"Call again with schema_name and/or name_contains to list fewer tables{search_text}.")
+    return "\n".join(summary)

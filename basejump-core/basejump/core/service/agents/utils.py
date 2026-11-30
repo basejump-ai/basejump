@@ -120,6 +120,9 @@ def parse_message(text: str) -> list:
             continue
         if (
             constants.SQL_TABLES_TOOL_NM_PREFIX in chunk
+            or constants.LIST_TABLES_TOOL_NM_PREFIX in chunk
+            or constants.SEARCH_TABLES_TOOL_NM_PREFIX in chunk
+            or constants.TABLE_SCHEMAS_TOOL_NM_PREFIX in chunk
             or constants.SQL_EXEC_TOOL_NM_PREFIX in chunk
             or constants.VIS_TOOL_NM in chunk
             or constants.DOCS_TOOL_NM in chunk
