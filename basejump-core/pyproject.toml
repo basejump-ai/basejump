@@ -17,10 +17,12 @@ dependencies = [
     # Analysis/Transformation
     "numpy>=1.25.2,<2.0.0",
     "pandas>=2.0.3,<3.0.0",
-    # sqlmesh pins sqlglot; 0.215.0 is the first release whose pin allows sqlglot 27.10.0
-    "sqlmesh>=0.215.0",
-    # The read-only SQL check needs expression classes that sqlglot added up to 27.10.0 (exp.Revoke)
-    "sqlglot>=27.10.0",
+    # sql-guardrails checks the SQL the LLM writes (tables, columns, SELECT *, quoting, filter values). It needs
+    # sqlglot 30.35 or newer and below 31, because it relies on sqlglot optimizer internals that change between
+    # major versions. Until sql-guardrails is on PyPI, install it from a checkout of
+    # https://github.com/basejump-ai/sql-guardrails
+    "sql-guardrails>=0.1.0,<0.2",
+    "sqlglot>=30.35,<31",
 
     # AWS
     "aioboto3>=13.2.0",

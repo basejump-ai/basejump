@@ -13,6 +13,7 @@ from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
 from sqlglot.dialects.mysql import MySQL
 from sqlglot.dialects.snowflake import Snowflake
+from sqlglot.tokens import TokenType
 
 from basejump.core.models import enums, errors
 
@@ -176,6 +177,17 @@ def _check_comments(sql_query: str, sqlglot_dialect: str) -> None:
         tokens = sqlglot.tokenize(sql_query, dialect=sqlglot_dialect)
     except sqlglot_errors.TokenError as e:
         raise errors.ReadOnlySQLError(f"The query could not be parsed: {str(e)[:1000]}") from e
+    for token, next_token in zip(tokens, tokens[1:]):
+        # Newer sqlglot versions tokenize such a -- as two minus signs for some of these dialects, as MySQL
+        # does. It is still rejected, so the result does not depend on how sqlglot reads it.
+        if (
+            token.token_type == TokenType.DASH
+            and next_token.token_type == TokenType.DASH
+            and next_token.start == token.end + 1
+        ):
+            raise errors.ReadOnlySQLError(
+                "A -- comment must be followed by a space; without one MySQL runs the rest of the line."
+            )
     for token in tokens:
         for comment in token.comments or []:
             # The token keeps only the text inside the comment, so look in the SQL for the opening /* to
