@@ -294,6 +294,37 @@ def test_sql_tool_plans_before_checking_filter_values():
     assert calls == []
 
 
+def test_sql_tool_falls_back_to_sample_values_when_filters_cannot_be_verified():
+    tool = sql_tool()
+    sample_calls = []
+
+    async def verify_filter_values(sql_query, before_fetch=None):
+        raise errors.UnverifiedColumns("Column verification failed")
+
+    class FakeSampler:
+        def __init__(self, sqlglot_dialect, conn_params):
+            pass
+
+        async def get_where_clause_sample_values(self, sql_query):
+            sample_calls.append(sql_query)
+            return "Column: sales_nw.customers.state\n    Values: CA, NY"
+
+    async def run_ai_sql_query(sql_query):
+        return "ran"
+
+    tool.client_conn_params = SimpleNamespace()  # type: ignore[assignment]
+    tool.guardrails.verify_filter_values = verify_filter_values  # type: ignore[method-assign]
+    tool.run_ai_sql_query = run_ai_sql_query  # type: ignore[method-assign]
+    sql_query = "SELECT name FROM sales_nw.customers WHERE state = 'Cal'"
+    with mock.patch("basejump.core.service.agents.tools.sql.runner.SQLSampler", FakeSampler):
+        msg = asyncio.run(tool.run_sql(sql_query))
+        assert "Values: CA, NY" in msg
+        assert sample_calls == [sql_query]
+        # The sample values are shown once; after that the query runs
+        assert asyncio.run(tool.run_sql(sql_query)) == "ran"
+    assert sample_calls == [sql_query]
+
+
 def test_semantic_cache_response_differing_only_in_its_where_clause_stays_verified():
     tool = sql_tool()
     semcache_response = SimpleNamespace(

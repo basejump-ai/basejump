@@ -211,7 +211,7 @@ After stating your plan, do one of the following:
                 logger.warning("Failed comparing sql queries: %s", str(e))
 
     async def _handle_unverified_columns(self, sql_query: str):
-        if self.provided_sample_vals:
+        if not self.provided_sample_vals:
             # Get where clause sample values as a backup if column check fails
             try:
                 sampler = SQLSampler(sqlglot_dialect=self.sqlglot_dialect, conn_params=self.client_conn_params)
