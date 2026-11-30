@@ -65,10 +65,11 @@ services:
     volumes:
       - .:/work
     working_dir: /work
-    # The coverage report is printed, and written to coverage.xml and htmlcov/ in the checkout
+    # The coverage report is printed, and written to coverage.xml and htmlcov/ in the checkout. The pytest workflow
+    # sets TERMINAL_COVERAGE_REPORT to nothing so the table is left out here, and prints it in a step of its own.
     command: >
       python -m pytest tests
-      --cov --cov-config=.coveragerc --cov-report=term --cov-report=xml --cov-report=html
+      --cov --cov-config=.coveragerc ${TERMINAL_COVERAGE_REPORT---cov-report=term} --cov-report=xml --cov-report=html
       --timeout=300 -o log_cli=false -p no:cacheprovider -q
     networks:
       - offline

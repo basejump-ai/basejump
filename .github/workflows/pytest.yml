@@ -41,8 +41,22 @@ jobs:
 
       # The tests run in that image with the checkout mounted, next to a Postgres and a Redis container. Their
       # network has no route to the internet, and the AI models are offline fakes, so no external service is called.
+      # The coverage table is left out of this step's log and printed by the next step
       - name: Test with coverage
         run: docker compose -f docker-compose.test.yaml run --rm tests
+        env:
+          TERMINAL_COVERAGE_REPORT: ""
+
+      # Runs after failed tests too, because the coverage data is written either way
+      - name: Print the coverage table
+        if: always()
+        run: |
+          if [ -f .coverage ]; then
+            docker compose -f docker-compose.test.yaml run --rm --no-deps tests \
+              python -m coverage report --rcfile=.coveragerc
+          else
+            echo "No coverage data was written."
+          fi
 
       - name: Add the coverage table to the run summary
         if: always()
