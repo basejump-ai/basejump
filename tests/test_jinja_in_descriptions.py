@@ -57,7 +57,6 @@ async def get_tables_prompt(schemas: list[sch.DBSchema], table_info: Union[str, 
     tables = [table_info] if isinstance(table_info, str) else table_info
     tool = make_tool(schemas)
     with (
-        mock.patch.object(TableRetrieverTool, "use_sub_questions", mock.AsyncMock(return_value=[])),
         mock.patch.object(TableRetrieverTool, "get_sql_tables_helper", mock.AsyncMock(return_value=tables)),
         mock.patch("basejump.core.service.agents.tools.utils.update_llm_tokens", mock.AsyncMock()),
     ):

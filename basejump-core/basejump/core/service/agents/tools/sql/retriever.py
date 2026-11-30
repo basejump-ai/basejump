@@ -3,7 +3,6 @@ import uuid
 
 import redis
 from llama_index.core import VectorStoreIndex
-from llama_index.core.chat_engine import SimpleChatEngine
 from llama_index.core.indices.struct_store.sql_retriever import SQLTableRetriever
 from llama_index.core.llms.function_calling import FunctionCallingLLM
 from llama_index.core.objects import SQLTableNodeMapping, base
@@ -25,8 +24,6 @@ from basejump.core.database.manager import TableManager
 from basejump.core.database.vector.utils import get_vector_idx
 from basejump.core.models import constants, enums, errors
 from basejump.core.models import schemas as sch
-from basejump.core.models.ai import formats as fmt
-from basejump.core.models.ai import formatter
 from basejump.core.models.ai.catalog import AICatalog
 from basejump.core.models.prompts import retrieved_sql_tables_prompt
 from basejump.core.service.agents.tools import utils as tool_utils
@@ -38,7 +35,8 @@ RELEVANCE_THRESHOLD = 0.1
 
 
 class TableRetrieverTool(BaseTool):
-    TABLES_TO_RETRIEVE: int = 8
+    # 12 tables cover as many questions as the sub-question step this replaced did, without its LLM calls
+    TABLES_TO_RETRIEVE: int = 12
 
     def __init__(
         self,
@@ -96,7 +94,6 @@ vector_db_uuid: {str(vector_db_uuid)}
         )
         # Setup the SQL Retriever
         self.sql_retriever = self.setup_sql_retriever(top_k=self.TABLES_TO_RETRIEVE)
-        self.sub_prompt_sql_retriever = self.setup_sql_retriever(top_k=self.TABLES_TO_RETRIEVE)
         # TODO: See if I need varying names for different databases
         func = self.get_sql_tables
         name = constants.get_sql_tables_tool_nm(conn_id=self.conn_id)
@@ -189,75 +186,13 @@ Here is a description of the SQL database connection: """
         )
         return sql_retriever
 
-    async def use_sub_questions(self, prompt) -> list:
-        # Ask the agent to classify the prompt
-        ai_catalog = AICatalog(callback_manager=self.prompt_metadata.callback_manager)
-        llm = ai_catalog.get_llm(model_info=self.service_context.large_model_info)
-        agent = SimpleChatEngine.from_defaults(llm=llm)
-        agent_prompt = f"""\
-Return True if the following is True, otherwise return False. If you consider the following prompt to be \
-multiple questions in one, uses many commas, requests many things which likely will require using multiple tables, or \
-is in general considered to be complex, return True. Otherwise return False. Here is the prompt: \
-{prompt}"""
-        agent_output = await agent.achat(message=agent_prompt)
-        # Extract the answer
-        format_json_response = formatter.JSONResponseFormatter(
-            response=agent_output.response,
-            pydantic_format=fmt.TrueFalseBool,
-            llm=llm,  # NOTE: GPT 4o-mini selects sub-questions too often
-            small_model_info=self.service_context.small_model_info,
-        )
-        extract = await format_json_response.format()
-        logger.debug("Decision to use sub-question tool: %s", extract.true_false_bool)
-        if not extract.true_false_bool:
-            return []
-        logger.debug("Agent decided to use sub-questions to retrieve tables")
-        # Ask the agent for the sub prompts
-        agent_prompt = f"""\
-Take the following prompt and break it out into 2-3 more distinct sub-prompts. \
-Each sub-prompt should be a component of the original prompt with additional keywords \
-and synonyms added to make the topic clear. Here is an example: \
-Original prompt: Get me a report with users, teams, and clients. \n\
-New sub-prompts: \n\
-1. A report of users (i.e. purchaser and person)\n\
-2. A report of teams (i.e. groups and crew)\n\
-3. A report of clients (i.e. customers) \n\
-Use a numbered list when answering. There should be no overlap in the subjects of the sub-prompts.\
-Here is the prompt that needs to be broken out: \n\n\
-{prompt}
-"""
-        agent_output = await agent.achat(message=agent_prompt)
-        # Extract the sub prompts
-        format_json_response = formatter.JSONResponseFormatter(
-            response=agent_output.response,
-            pydantic_format=fmt.SubPrompts,
-            llm=llm,  # NOTE: GPT 4o-mini selects sub-questions too often
-            small_model_info=self.service_context.small_model_info,
-        )
-        extract = await format_json_response.format()
-        # For each sub-prompt, get related tables
-        final_tables = set()
-        logger.debug("Here are the sub_questions: \n-%s", "\n- ".join(extract.sub_prompts))
-        for sub_prompt in extract.sub_prompts:
-            retrieved_tables = await self.get_sql_tables_helper(
-                inquiry=sub_prompt, sql_retriever=self.sub_prompt_sql_retriever
-            )
-            final_tables.update(retrieved_tables)
-        return list(final_tables)
-
     async def get_sql_tables(self, inquiry):
         """Retrieve SQL tables to use in the SQL query"""
         # Need more tokens for large SQL queries
         logger.debug("Here is the get SQL tables inquiry: %s", inquiry)
         await tool_utils.update_llm_tokens(llm=self.llm, max_tokens=8000)
-        tables = None
         try:
-            tables = await self.use_sub_questions(prompt=inquiry)
-        except Exception as e:
-            logger.warning(f"Failed to use sub questions: {str(e)}")
-        try:
-            if not tables:
-                tables = await self.get_sql_tables_helper(inquiry=inquiry, sql_retriever=self.sql_retriever)
+            tables = await self.get_sql_tables_helper(inquiry=inquiry, sql_retriever=self.sql_retriever)
             tables_str = "\n\n".join(tables)
         except errors.NoRelevantTables as e:
             logger.warning("The AI was unable to find any relevant tables")
