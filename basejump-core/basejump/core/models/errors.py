@@ -67,25 +67,6 @@ class UnauthorizedUserVerifyRole(Exception):
         super().__init__(msg)
 
 
-class StarQueryError(Exception):
-    def __init__(self):
-        super().__init__(
-            "You are not allowed to use the * character to select columns. Name the columns directly instead."
-        )
-
-
-class HallucinatedColumnError(Exception):
-    pass
-
-
-class ColumnCapitalizationError(Exception):
-    pass
-
-
-class SQLParseError(Exception):
-    pass
-
-
 class SQLRunError(Exception):
     pass
 

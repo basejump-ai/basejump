@@ -1,7 +1,6 @@
 """Functions related to relational databases"""
 
 import re
-import string
 import uuid
 from datetime import datetime
 from typing import Optional, Union
@@ -120,15 +119,6 @@ def get_table_name(table_name: str):
 
 def get_table_schema(table_name: str):
     return table_name.split(".")[0] if len(table_name.split(".")) > 1 else None
-
-
-def fuzzify_filter_value(value):
-    # TODO: Handle queries where the AI is using Regex
-    logger.debug("fuzzifying value: %s", value)
-    new_value = re.sub(f"[{re.escape(string.punctuation)}]", " ", value.lower()).strip().replace(" ", "%")
-    final_value = f"%{new_value}%"
-    logger.debug("fuzzified value: %s", final_value)
-    return final_value
 
 
 def get_query_column_values(query_result: sch.QueryResultDF, column_index: int = 0) -> list:
