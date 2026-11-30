@@ -197,26 +197,6 @@ class DBColumn(BaseModel):
     column_name: str
     table_name: str
     schema_name: Optional[str] = None
-    filters: list = Field(
-        default_factory=list,
-        description="A list of values used to filter the column if the column was used in a WHERE clause. \
-It will only be more than one value if an IN was used.",
-    )
-    column_w_func: Optional[str] = Field(
-        default=None, description="The raw column with surrounding functions as a string"
-    )
-    cast_type: Optional[str] = Field(
-        default=None,
-        description="If the column is being cast, this provides \
-the value it is being cast to.",
-    )
-    column_type: Optional[str] = None
-    quoted: bool = Field(default=False, description="Whether or not the column is quoted in the DB")
-    ignore: Optional[bool] = Field(
-        default=False,
-        description="""Use this field to remove this column from consideration for the AI for use in SQL queries. \
-This will also remove this table as a viewable table for users when exploring the database as well.""",
-    )
 
 
 class SharedTableColumns(BaseModel):

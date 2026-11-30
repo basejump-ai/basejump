@@ -3,13 +3,12 @@
 import uuid
 from typing import Sequence
 
-from sqlalchemy import Row, func, select
+from sqlalchemy import Row, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import load_only, selectinload
+from sqlalchemy.orm import selectinload
 
 from basejump.core.common.config.logconfig import set_logging
 from basejump.core.database.crud import utils as crud_utils
-from basejump.core.database.manager import TableManager
 from basejump.core.models import constants, errors
 from basejump.core.models import schemas as sch
 from basejump.core.models.models import (
@@ -20,59 +19,6 @@ from basejump.core.models.models import (
 )
 
 logger = set_logging(handler_option="stream", name=__name__)
-
-
-async def get_columns_by_name(
-    db: AsyncSession, columns: list[sch.DBColumn], conn_id: int, schemas: list[sch.DBSchema]
-) -> list[sch.DBColumn]:
-    column_names = [column.column_name.lower() for column in columns]
-    logger.debug(f"Column names: {column_names}")
-    stmt = (
-        select(DBTableColumns, DBTables)
-        .join(DBTables)
-        .join(ConnTableAssociation)
-        .where(
-            ConnTableAssociation.conn_id == conn_id,
-            func.lower(DBTableColumns.column_name).in_(column_names),
-        )
-        .options(
-            load_only(
-                DBTableColumns.column_name,
-                DBTableColumns.column_type,
-                DBTableColumns.distinct_values,
-            )
-        )
-        .options(load_only(DBTables.table_name))
-    )
-    result = await db.execute(stmt)
-    result_columns = result.all()
-    final_columns = []
-    for result_col, result_tbl in result_columns:
-        # Render the table
-        rendered_tbl = await TableManager.arender_query_jinja(jinja_str=result_tbl.table_name, schemas=schemas)
-        for column in columns:
-            split_table = rendered_tbl.split(".")
-            if len(split_table) == 2:
-                schema_name = split_table[0]
-                table_name = split_table[1]
-            else:
-                schema_name = None
-                table_name = split_table[0]
-            if (
-                column.table_name.lower() == table_name.lower()
-                and result_col.column_name.lower() == column.column_name.lower()
-                and (column.schema_name.lower() if column.schema_name else None)
-                == (schema_name.lower() if schema_name else None)
-            ):
-                db_col = sch.DBColumn(
-                    column_name=column.column_name,
-                    table_name=column.table_name,
-                    schema_name=column.schema_name,
-                    filters=result_col.distinct_values if result_col.distinct_values else [],
-                    column_type=result_col.column_type,
-                )
-                final_columns.append(db_col)
-    return final_columns
 
 
 async def get_tables_using_db_id(db: AsyncSession, db_id: int, get_columns: bool = False) -> list[DBTables]:
@@ -192,8 +138,17 @@ async def get_all_tables(db: AsyncSession) -> list[Row]:
 
 
 async def get_all_columns(db: AsyncSession, conn_id: int) -> list[Row]:
+    """Get every column of the tables of a connection, with what the SQL checks need to know about each"""
     stmt = (
-        select(DBTables.table_name, DBTableColumns.column_name, DBTableColumns.ignore, DBTableColumns.quoted)
+        select(
+            DBTables.table_name,
+            DBTables.ignore.label("table_ignore"),
+            DBTableColumns.column_name,
+            DBTableColumns.column_type,
+            DBTableColumns.distinct_values,
+            DBTableColumns.ignore,
+            DBTableColumns.quoted,
+        )
         .join(DBTables)
         .join(ConnTableAssociation, DBTables.tbl_id == ConnTableAssociation.tbl_id)
     ).filter(ConnTableAssociation.conn_id == conn_id)
