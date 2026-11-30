@@ -572,6 +572,27 @@ async def test_search_drops_a_table_the_index_matches_in_another_case():
     assert "1. sales.orders" in output
 
 
+async def test_get_sql_tables_drops_a_table_the_index_matches_in_another_case():
+    """The existing search has the same exact-name check as the new tools."""
+    indexed = {**INDEXED, "SALES.ORDERS": "Customer orders with totals"}
+    harness = Harness(indexed=indexed)
+    tool = harness.tool
+    tool.filters = tool.build_table_metadata_filters(
+        table_names=[table.stored_name for table in tool.catalog_tables], db_uuid=DB_UUID, client_uuid=CLIENT_UUID
+    )
+    # The index itself returns the table in the other case, since its name filter ignores case
+    unchecked = await tool.table_index.as_retriever(similarity_top_k=30, filters=tool.filters).aretrieve(
+        "customer orders with totals"
+    )
+    assert "SALES.ORDERS" in {node.node.metadata["name"] for node in unchecked}
+
+    tables = await tool.get_sql_tables_helper(
+        inquiry="customer orders with totals", sql_retriever=tool.setup_sql_retriever(top_k=30)
+    )
+    assert any("sales.orders" in table for table in tables)
+    assert not any("SALES.ORDERS" in table for table in tables)
+
+
 async def test_search_schema_argument_restricts_the_search():
     harness = Harness()
     output = await harness.tool.search_tables(queries=["customer orders"], schema_name="WEB")

@@ -8,7 +8,8 @@ from llama_index.core import VectorStoreIndex
 from llama_index.core.indices.struct_store.sql_retriever import SQLTableRetriever
 from llama_index.core.llms.function_calling import FunctionCallingLLM
 from llama_index.core.objects import SQLTableNodeMapping, base
-from llama_index.core.schema import QueryBundle
+from llama_index.core.postprocessor.types import BaseNodePostprocessor
+from llama_index.core.schema import NodeWithScore, QueryBundle
 from llama_index.core.tools import FunctionTool
 from llama_index.core.tools.function_tool import create_tool_metadata
 from llama_index.core.vector_stores import (
@@ -55,6 +56,21 @@ SEARCH_FETCH_MULTIPLE = 3
 TABLE_SCHEMAS_TOKEN_BUDGET = 30_000
 MAX_TABLE_SCHEMAS = 20
 NOT_FOUND_LABEL = "Not found (unknown or not permitted)"
+
+
+class PermittedTablesPostprocessor(BaseNodePostprocessor):
+    """Keeps only the tables whose names are exactly ones the connection is permitted to use.
+
+    The index matches the names of its filter in any letter case, so it can return a table whose name differs from
+    a permitted one only in case.
+    """
+
+    table_names: frozenset[str]
+
+    def _postprocess_nodes(
+        self, nodes: list[NodeWithScore], query_bundle: Optional[QueryBundle] = None
+    ) -> list[NodeWithScore]:
+        return [node for node in nodes if node.node.metadata.get("name") in self.table_names]
 
 
 class TableRetrieverTool(BaseTool):
@@ -271,9 +287,16 @@ those tables, which the others share, and the names of all of them.""",
     def setup_sql_retriever(self, top_k: int) -> SQLTableRetriever:
         """Return the SQL engine"""
         index_table_retriever = self.table_index.as_retriever(similarity_top_k=top_k, filters=self.filters)
+        # The permitted names are the ones the filters were built from
+        permitted_names = frozenset(
+            str(metadata_filter.value)
+            for metadata_filter in self.filters.filters
+            if isinstance(metadata_filter, MetadataFilter) and metadata_filter.key == "name"
+        )
         table_retriever = base.ObjectRetriever(
             retriever=index_table_retriever,
             object_node_mapping=SQLTableNodeMapping(),
+            node_postprocessors=[PermittedTablesPostprocessor(table_names=permitted_names)],
         )
         sql_retriever = SQLTableRetriever(
             table_retriever=table_retriever,
