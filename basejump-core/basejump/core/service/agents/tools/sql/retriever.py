@@ -8,7 +8,7 @@ from llama_index.core import VectorStoreIndex
 from llama_index.core.indices.struct_store.sql_retriever import SQLTableRetriever
 from llama_index.core.llms.function_calling import FunctionCallingLLM
 from llama_index.core.objects import SQLTableNodeMapping, base
-from llama_index.core.schema import NodeWithScore, QueryBundle
+from llama_index.core.schema import QueryBundle
 from llama_index.core.tools import FunctionTool
 from llama_index.core.tools.function_tool import create_tool_metadata
 from llama_index.core.vector_stores import (
@@ -49,6 +49,10 @@ RELEVANCE_THRESHOLD = 0.1
 MAX_SEARCH_QUERIES = 5
 DEFAULT_SEARCH_TOP_K = 10
 MAX_SEARCH_TOP_K = 30
+# Tables of one family are shown as one search result, so more tables than results are read from the index
+SEARCH_FETCH_MULTIPLE = 3
+# About 4 characters per token. Tables over this are left out of get_table_schemas for the AI to ask for again.
+TABLE_SCHEMAS_TOKEN_BUDGET = 30_000
 MAX_TABLE_SCHEMAS = 20
 NOT_FOUND_LABEL = "Not found (unknown or not permitted)"
 
@@ -150,7 +154,8 @@ you pick.""",
             description=f"""This tool searches the tables of the SQL database connection by meaning and returns, \
 for each query, a ranked list of table names with a similarity score (higher is more similar) and without columns. \
 Use it for large databases: pass up to {MAX_SEARCH_QUERIES} queries at once in queries, each describing one thing \
-you are looking for. top_k is the number of tables returned for each query (default {DEFAULT_SEARCH_TOP_K}, at most \
+you are looking for. Tables that differ only by a trailing number are one result ending in *, as in \
+{list_tables_nm}. top_k is the number of results returned for each query (default {DEFAULT_SEARCH_TOP_K}, at most \
 {MAX_SEARCH_TOP_K}). Optionally pass tables (full table names) to score only those tables against the queries, or \
 schema_name to search only one schema. Then use {table_schemas_nm} to get the columns of the tables you pick.""",
         )
@@ -453,23 +458,29 @@ or check the underlying SQL database connection for misconfiguration."""
         filters = self.build_table_metadata_filters(
             table_names=list(by_stored_name), db_uuid=self.vector_db_uuid, client_uuid=self.vector_client_uuid
         )
-        retriever = self.table_index.as_retriever(similarity_top_k=clamped_top_k, filters=filters)
+        fetch_k = min(clamped_top_k * SEARCH_FETCH_MULTIPLE, len(candidates))
+        retriever = self.table_index.as_retriever(similarity_top_k=fetch_k, filters=filters)
         try:
             # The relevance threshold of get_sql_tables is not used: the scores are returned for the AI to judge
             results = await asyncio.gather(*[retriever.aretrieve(query) for query in cleaned_queries])
         except Exception as e:
             self.raise_index_error(e)
-        self.check_resolved_jinja(
-            [
-                by_stored_name[name]
-                for nodes in results
-                for name in (str(node.node.metadata.get("name")) for node in nodes)
-                if name in by_stored_name
-            ]
-        )
         sections = []
         for query, nodes in zip(cleaned_queries, results):
-            sections.append(self.format_search_results(query=query, nodes=nodes, by_stored_name=by_stored_name))
+            hits = []
+            for node in nodes:
+                table = by_stored_name.get(str(node.node.metadata.get("name")))
+                if table is None:
+                    # The index matches names in any case, so only an exact match is a table that may be shown
+                    logger.warning("Dropping a search result that is not one of the tables searched")
+                    continue
+                hits.append((table, node.score or 0.0))
+            self.check_resolved_jinja([table for table, _ in hits])
+            # top_k counts the lines shown, in which the tables of a family are one line
+            search_results = table_catalog.collapse_search_hits(
+                hits=hits, catalog_tables=self.catalog_tables, searched_tables=candidates, top_k=clamped_top_k
+            )
+            sections.append(self.format_search_results(query=query, search_results=search_results))
         sections += notes
         sections.append(
             f"Use {constants.get_table_schemas_tool_nm(conn_id=self.conn_id)} to get the columns of the tables you "
@@ -478,16 +489,14 @@ or check the underlying SQL database connection for misconfiguration."""
         return "\n\n".join(sections)
 
     @staticmethod
-    def format_search_results(query: str, nodes: list[NodeWithScore], by_stored_name: dict[str, CatalogTable]) -> str:
+    def format_search_results(query: str, search_results: Sequence[table_catalog.SearchResult]) -> str:
         lines = [f"Query: {query}"]
-        for node in nodes:
-            table = by_stored_name.get(str(node.node.metadata.get("name")))
-            if table is None:
-                # The index matches names in any case, so only an exact match is a table that may be shown
-                logger.warning("Dropping a search result that is not one of the tables searched")
-                continue
-            line = f"{len(lines)}. {table.name} (score {(node.score or 0.0):.3f})"
-            description = table_catalog.format_description(table.description)
+        for search_result in search_results:
+            line = f"{len(lines)}. {search_result.name} (score {search_result.score:.3f}"
+            if search_result.best_matches:
+                line += f", best match {', '.join(search_result.best_matches)}"
+            line += ")"
+            description = table_catalog.format_description(search_result.description)
             lines.append(f"{line} - {description}" if description else line)
         if len(lines) == 1:
             lines.append("No tables found.")
@@ -530,9 +539,11 @@ or check the underlying SQL database connection for misconfiguration."""
                 )
             except Exception as e:
                 self.raise_index_error(e)
-        rendered_tables = []
+        rendered_tables: list[str] = []
         not_indexed = []
+        left_out: list[str] = []
         unresolved = []
+        tokens = 0
         for item, table in zip(found, representatives):
             if table.stored_name not in table_info:
                 not_indexed.append(item.name)
@@ -543,12 +554,16 @@ or check the underlying SQL database connection for misconfiguration."""
             )
             unresolved += table_unresolved
             if isinstance(item, TableFamily):
-                member_names = ", ".join(member.name for member in item.members)
                 rendered_table = (
                     f"{rendered_table.rstrip()}\n"
-                    f"# {item.name} is {len(item.members)} tables with the columns of {table.name} above: "
-                    f"{member_names}"
+                    f"# {item.name} is {len(item.members)} tables with the columns of {table.name} above "
+                    f"({table_catalog.format_family_members(item)})"
                 )
+            # Whole tables are returned in the order asked for until the budget is used up, and always the first
+            tokens += table_catalog.estimate_tokens(rendered_table)
+            if left_out or (rendered_tables and tokens > TABLE_SCHEMAS_TOKEN_BUDGET):
+                left_out.append(item.name)
+                continue
             rendered_tables.append(rendered_table)
         if unresolved:
             logger.warning("These table names still have jinja in them after rendering: %s", unresolved)
@@ -557,6 +572,11 @@ or check the underlying SQL database connection for misconfiguration."""
             notes.append(
                 f"No columns are stored for: {', '.join(not_indexed)}. These tables exist, but their metadata is "
                 "missing from the index, so the database needs to be reindexed to use them."
+            )
+        if left_out:
+            notes.append(
+                f"Left out to keep this response from getting too long: {', '.join(left_out)}. "
+                f"Call {constants.get_table_schemas_tool_nm(conn_id=self.conn_id)} again with those names."
             )
         if not rendered_tables:
             return "\n".join(["No table columns to return."] + notes)

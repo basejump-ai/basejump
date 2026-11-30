@@ -65,6 +65,8 @@ INDEXED = {
 }
 NOT_PERMITTED = ["hr.salaries", "hr.employees"]
 PERMITTED = [name for name in INDEXED if name not in NOT_PERMITTED]
+# The lines the permitted tables are shown as: the three events tables are one family
+RESULT_LINES = len(PERMITTED) - 2
 DESCRIPTIONS = {"sales.orders": "One row per order", "web.events_20210101": "Raw click events"}
 
 
@@ -493,10 +495,13 @@ async def test_search_returns_ranked_tables_with_scores_for_each_query():
     assert list(sections) == ["customer orders", "website click events"]
     assert sections["customer orders"][0].startswith("1. sales.orders (score ")
     assert sections["customer orders"][0].endswith(" - One row per order")
-    assert sections["website click events"][0].startswith("1. web.events_2021010")
+    assert sections["website click events"][0] == (
+        "1. web.events_* (score 1.000, best match events_20210101, events_20210102, events_20210103) - "
+        "Raw click events"
+    )
     for lines in sections.values():
-        scores = [float(re.search(r"\(score (-?\d\.\d{3})\)", line).group(1)) for line in lines]  # type: ignore
-        assert len(scores) == len(PERMITTED)
+        scores = [float(re.search(r"\(score (-?\d\.\d{3})", line).group(1)) for line in lines]  # type: ignore
+        assert len(scores) == RESULT_LINES
         assert scores == sorted(scores, reverse=True)
     # Names and scores only: no columns
     assert "customer_id" not in output
@@ -515,8 +520,8 @@ async def test_search_score_is_the_similarity_rounded_to_three_decimals():
 async def test_search_does_not_apply_the_relevance_threshold():
     harness = Harness()
     lines = search_sections(await harness.tool.search_tables(queries=["zebra"]))["zebra"]
-    assert len(lines) == len(PERMITTED)
-    assert all("(score 0.000)" in line for line in lines)
+    assert len(lines) == RESULT_LINES
+    assert all("(score 0.000" in line for line in lines)
 
 
 async def test_search_never_returns_a_table_that_is_not_permitted():
@@ -526,7 +531,7 @@ async def test_search_never_returns_a_table_that_is_not_permitted():
     assert "sales.orders_archive" not in output
     assert searched_names(harness.store) == set(PERMITTED)
     for lines in search_sections(output).values():
-        assert len(lines) == len(PERMITTED)
+        assert len(lines) == RESULT_LINES
 
 
 async def test_search_tables_argument_cannot_widen_the_permitted_tables():
@@ -584,15 +589,19 @@ async def test_search_tables_argument_with_a_family_searches_its_members():
 async def test_search_clamps_top_k(top_k, used, noted):
     harness = Harness()
     output = await harness.tool.search_tables(queries=["orders"], top_k=top_k)
-    assert harness.store.queries[-1].similarity_top_k == used
-    assert len(search_sections(output)["orders"]) == min(used, len(PERMITTED))
+    # More tables than results are read from the index, since the tables of a family are one result
+    assert harness.store.queries[-1].similarity_top_k == min(used * 3, len(PERMITTED))
+    assert len(search_sections(output)["orders"]) == min(used, RESULT_LINES)
     assert (f"top_k must be from 1 to 30, so {used} was used." in output) is noted
 
 
 async def test_search_default_top_k_is_ten():
     harness = Harness()
-    await harness.tool.search_tables(queries=["orders"])
-    assert harness.store.queries[-1].similarity_top_k == 10
+    names = [f"big.table_{chr(ord('a') + idx)}" for idx in range(40)]
+    harness = Harness(permitted=names, indexed={name: "orders" for name in names})
+    output = await harness.tool.search_tables(queries=["orders"])
+    assert harness.store.queries[-1].similarity_top_k == 30
+    assert len(search_sections(output)["orders"]) == 10
 
 
 async def test_search_uses_the_first_five_queries_and_says_so():
@@ -718,9 +727,195 @@ async def test_get_table_schemas_of_a_family_returns_one_member_and_the_names_of
     assert harness.table_info["web.events_20210101"].rstrip() in output
     assert "table_name: web.events_20210102" not in output
     assert (
-        "# web.events_* is 3 tables with the columns of web.events_20210101 above: "
-        "web.events_20210101, web.events_20210102, web.events_20210103"
-    ) in output
+        "# web.events_* is 3 tables with the columns of web.events_20210101 above "
+        "(events_20210101, events_20210102, events_20210103)"
+    ) in output.split("\n")
+
+
+async def test_get_table_schemas_of_a_large_family_names_its_first_and_last_member():
+    names = [f"web.events_202101{day:02d}" for day in range(1, 32)]
+    harness = Harness(permitted=names, indexed={name: "Click events" for name in names})
+    output = await harness.get_table_schemas(["web.events_*"])
+    assert harness.fetches[0]["table_names"] == ["web.events_20210101"]
+    assert (
+        "# web.events_* is 31 tables with the columns of web.events_20210101 above "
+        "(events_20210101 ... events_20210131)"
+    ) in output.split("\n")
+    assert "events_20210102" not in output
+
+
+def test_family_members_are_all_named_up_to_five():
+    five = table_catalog.group_tables(catalog([f"s.t_202{idx}" for idx in range(5)]))[0]
+    six = table_catalog.group_tables(catalog([f"s.t_202{idx}" for idx in range(6)]))[0]
+    assert isinstance(five, TableFamily) and isinstance(six, TableFamily)
+    assert table_catalog.format_family_members(five) == "t_2020, t_2021, t_2022, t_2023, t_2024"
+    assert table_catalog.format_family_members(six) == "t_2020 ... t_2025"
+
+
+# === Get table schemas tool: token budget ===
+
+
+def budget_harness() -> tuple[Harness, list[str], list[int]]:
+    names = [f"big.table_{chr(ord('a') + idx)}" for idx in range(6)]
+    harness = Harness(permitted=names, indexed={name: "A table" for name in names})
+    return harness, names, [table_catalog.estimate_tokens(harness.table_info[name]) for name in names]
+
+
+async def test_get_table_schemas_returns_whole_tables_in_order_up_to_the_token_budget(monkeypatch):
+    harness, names, tokens = budget_harness()
+    monkeypatch.setattr(retriever, "TABLE_SCHEMAS_TOKEN_BUDGET", sum(tokens[:3]))
+    asked = [names[4], names[1], names[5], names[0], names[2]]
+    output = await harness.get_table_schemas(asked)
+    for name in asked[:3]:
+        # A table is returned whole or not at all
+        assert harness.table_info[name] in output
+    for name in asked[3:]:
+        assert f"table_name: {name}" not in output
+    assert output.index(asked[0] + "\n") < output.index(asked[1] + "\n") < output.index(asked[2] + "\n")
+    assert output.split("\n")[0] == (
+        f"Left out to keep this response from getting too long: {asked[3]}, {asked[4]}. "
+        f"Call {SCHEMAS_TOOL} again with those names."
+    )
+
+
+async def test_get_table_schemas_at_the_token_budget_leaves_nothing_out(monkeypatch):
+    harness, names, tokens = budget_harness()
+    monkeypatch.setattr(retriever, "TABLE_SCHEMAS_TOKEN_BUDGET", sum(tokens))
+    output = await harness.get_table_schemas(names)
+    assert output.count("table_name: big.table_") == 6
+    assert "Left out" not in output
+
+
+async def test_get_table_schemas_always_returns_the_first_table(monkeypatch):
+    harness, names, _ = budget_harness()
+    monkeypatch.setattr(retriever, "TABLE_SCHEMAS_TOKEN_BUDGET", 1)
+    output = await harness.get_table_schemas(names[:3])
+    assert harness.table_info[names[0]] in output
+    assert output.count("table_name: big.table_") == 1
+    assert output.split("\n")[0].startswith(f"Left out to keep this response from getting too long: {names[1]}, ")
+
+
+async def test_get_table_schemas_leaves_out_every_table_after_the_first_that_does_not_fit(monkeypatch):
+    """A small table after a large one is left out too, so that the tables returned are the first ones asked for"""
+    harness, names, tokens = budget_harness()
+    harness.table_info[names[1]] = harness.table_info[names[1]] + "# padding\n" * 100
+    monkeypatch.setattr(retriever, "TABLE_SCHEMAS_TOKEN_BUDGET", sum(tokens[:3]))
+    output = await harness.get_table_schemas(names[:3])
+    assert output.count("table_name: big.table_") == 1
+    assert f"too long: {names[1]}, {names[2]}. " in output.split("\n")[0]
+
+
+def test_default_table_schemas_token_budget_is_about_thirty_thousand_tokens():
+    assert retriever.TABLE_SCHEMAS_TOKEN_BUDGET == 30_000
+
+
+# === Search: families ===
+
+
+def hits_of(tables: list[CatalogTable], scores: dict[str, float]) -> list[tuple[CatalogTable, float]]:
+    return [(table, scores[table.name]) for table in tables if table.name in scores]
+
+
+def test_search_hits_of_a_family_collapse_into_one_result_with_its_best_score():
+    tables = catalog(
+        ["fec.contributions_2016", "fec.contributions_2018", "fec.contributions_2020", "fec.committees"],
+        {"fec.contributions_2018": "Money given"},
+    )
+    scores = {
+        "fec.contributions_2018": 0.416,
+        "fec.committees": 0.3,
+        "fec.contributions_2016": 0.421,
+        "fec.contributions_2020": 0.42,
+    }
+    results = table_catalog.collapse_search_hits(hits_of(tables, scores), tables, tables, top_k=5)
+    assert results == [
+        table_catalog.SearchResult(
+            name="fec.contributions_*",
+            score=0.421,
+            description="Money given",
+            best_matches=("contributions_2016", "contributions_2020", "contributions_2018"),
+        ),
+        table_catalog.SearchResult(name="fec.committees", score=0.3),
+    ]
+
+
+def test_search_family_result_names_at_most_three_best_matches():
+    tables = catalog([f"s.t_202{idx}" for idx in range(6)])
+    scores = {table.name: 0.1 * (idx + 1) for idx, table in enumerate(tables)}
+    results = table_catalog.collapse_search_hits(hits_of(tables, scores), tables, tables, top_k=5)
+    assert [(result.name, result.best_matches) for result in results] == [("s.t_*", ("t_2025", "t_2024", "t_2023"))]
+
+
+def test_search_family_with_a_single_hit_is_still_shown_as_the_family():
+    tables = catalog(["s.t_2020", "s.t_2021", "s.other"])
+    results = table_catalog.collapse_search_hits(hits_of(tables, {"s.t_2021": 0.5}), tables, tables, top_k=5)
+    assert [(result.name, result.best_matches) for result in results] == [("s.t_*", ("t_2021",))]
+
+
+def test_search_top_k_counts_results_after_collapsing():
+    tables = catalog([f"s.t_202{idx}" for idx in range(4)] + ["s.a", "s.b", "s.c"])
+    scores = {"s.t_2020": 0.9, "s.t_2021": 0.8, "s.t_2022": 0.7, "s.a": 0.6, "s.t_2023": 0.5, "s.b": 0.4, "s.c": 0.3}
+    results = table_catalog.collapse_search_hits(hits_of(tables, scores), tables, tables, top_k=3)
+    assert [(result.name, result.score) for result in results] == [("s.t_*", 0.9), ("s.a", 0.6), ("s.b", 0.4)]
+
+
+def test_search_family_is_only_collapsed_over_the_members_searched():
+    tables = catalog(["s.t_2020", "s.t_2021", "s.t_2022", "s.other"])
+    scores = {"s.t_2020": 0.9, "s.t_2021": 0.8}
+    # Two of the three members were asked for: one result for them, which names only those
+    results = table_catalog.collapse_search_hits(hits_of(tables, scores), tables, tables[:2], top_k=5)
+    assert [(result.name, result.best_matches) for result in results] == [("s.t_*", ("t_2020", "t_2021"))]
+    # A single member that was asked for is that table
+    results = table_catalog.collapse_search_hits(hits_of(tables, {"s.t_2021": 0.8}), tables, tables[1:2], top_k=5)
+    assert results == [table_catalog.SearchResult(name="s.t_2021", score=0.8)]
+
+
+def test_search_singleton_with_a_numeric_suffix_stays_a_table():
+    tables = catalog(["web.sessions_2021", "web.pages"])
+    results = table_catalog.collapse_search_hits(hits_of(tables, {"web.sessions_2021": 0.5}), tables, tables, top_k=5)
+    assert results == [table_catalog.SearchResult(name="web.sessions_2021", score=0.5)]
+
+
+async def test_search_tool_top_k_counts_collapsed_lines_and_reads_more_from_the_index():
+    shards = {f"web.events_202101{day:02d}": "website click events" for day in range(1, 6)}
+    others = {"web.clicks": "website click totals", "web.pages": "website pages", "web.users": "people"}
+    indexed = {**shards, **others}
+    harness = Harness(permitted=list(indexed), indexed=indexed, descriptions={})
+    output = await harness.tool.search_tables(queries=["website click events"], top_k=2)
+    assert harness.store.queries[-1].similarity_top_k == 6
+    assert search_sections(output)["website click events"] == [
+        "1. web.events_* (score 1.000, best match events_20210101, events_20210102, events_20210103)",
+        "2. web.clicks (score 0.667)",
+    ]
+
+
+async def test_search_family_result_never_shows_a_member_that_is_not_permitted():
+    indexed = {**INDEXED, "web.events_20210104": "Website click events", "web.events_20201231": "Website click events"}
+    harness = Harness(indexed=indexed)
+    output = await harness.tool.search_tables(queries=["website click events"], top_k=30)
+    assert searched_names(harness.store) == set(PERMITTED)
+    assert "20210104" not in output and "20201231" not in output
+    assert search_sections(output)["website click events"][0].startswith(
+        "1. web.events_* (score 1.000, best match events_20210101, events_20210102, events_20210103)"
+    )
+    # Asking for the family or for the member by name does not reach it either
+    output = await harness.tool.search_tables(
+        queries=["website click events"], tables=["web.events_*", "web.events_20210104"]
+    )
+    assert searched_names(harness.store) == {"web.events_20210101", "web.events_20210102", "web.events_20210103"}
+    assert "20210104" not in output.replace("Not found (unknown or not permitted): web.events_20210104", "")
+
+
+async def test_search_restricted_to_some_members_of_a_family_collapses_only_those():
+    harness = Harness()
+    output = await harness.tool.search_tables(
+        queries=["website click events"], tables=["web.events_20210102", "web.events_20210103"]
+    )
+    assert search_sections(output)["website click events"] == [
+        "1. web.events_* (score 1.000, best match events_20210102, events_20210103)"
+    ]
+    output = await harness.tool.search_tables(queries=["website click events"], tables=["web.events_20210102"])
+    assert search_sections(output)["website click events"] == ["1. web.events_20210102 (score 1.000)"]
 
 
 async def test_get_table_schemas_family_name_cannot_reach_tables_that_are_not_permitted():

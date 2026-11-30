@@ -14,6 +14,10 @@ MAX_DESCRIPTION_CHARS = 200
 # Tables named alike except for a trailing run of this many digits or more are date or number shards of one table
 FAMILY_SUFFIX_PATTERN = re.compile(r"^(.*\D)(\d{4,})$")
 FAMILY_WILDCARD = "*"
+# A family of this many tables or fewer has all of its members named where its members are described
+MAX_FAMILY_MEMBERS_NAMED = 5
+# The most members of a family named as its best matches in a search result
+MAX_BEST_MATCHES = 3
 
 
 @dataclass(frozen=True)
@@ -48,6 +52,19 @@ class TableFamily:
 
 
 CatalogItem = Union[CatalogTable, TableFamily]
+
+
+@dataclass(frozen=True)
+class SearchResult:
+    """A line of a table search: a table, or the tables of a family that were found"""
+
+    # The name of the table, or of the family
+    name: str
+    # The score of the table, or of the family's best match
+    score: float
+    description: Optional[str] = None
+    # The short names of the members of the family that matched best, best first. Empty for a table.
+    best_matches: tuple[str, ...] = ()
 
 
 def estimate_tokens(text: str) -> int:
@@ -124,6 +141,51 @@ def resolve_table_names(names: Sequence[str], tables: Sequence[CatalogTable]) ->
             seen.add(match.name)
             found.append(match)
     return found, not_found
+
+
+def format_family_members(family: TableFamily) -> str:
+    """The short names of the members of a small family, or the first and last of a large one"""
+    short_names = [member.short_name for member in family.members]
+    if len(short_names) <= MAX_FAMILY_MEMBERS_NAMED:
+        return ", ".join(short_names)
+    return f"{short_names[0]} ... {short_names[-1]}"
+
+
+def collapse_search_hits(
+    hits: Sequence[tuple[CatalogTable, float]],
+    catalog_tables: Sequence[CatalogTable],
+    searched_tables: Sequence[CatalogTable],
+    top_k: int,
+) -> list[SearchResult]:
+    """Group the hits of a search that are of one family into one result, and keep the best top_k results.
+
+    Families are those of the whole catalog, so a table is of the same family here as in the listed catalog. Only
+    the hits are shown though, and a family of which a single member was searched is shown as that table.
+    """
+    family_of: dict[str, TableFamily] = {}
+    for item in group_tables(catalog_tables):
+        if isinstance(item, TableFamily):
+            family_of.update({member.name: item for member in item.members})
+    searched_cts: dict[str, int] = {}
+    for table in searched_tables:
+        if table.name in family_of:
+            family_name = family_of[table.name].name
+            searched_cts[family_name] = searched_cts.get(family_name, 0) + 1
+    grouped: dict[str, list[tuple[CatalogTable, float]]] = {}
+    for table, score in sorted(hits, key=lambda hit: hit[1], reverse=True):
+        family = family_of.get(table.name)
+        collapse = family is not None and searched_cts.get(family.name, 0) > 1
+        grouped.setdefault(family.name if family is not None and collapse else table.name, []).append((table, score))
+    results = []
+    for name, group in grouped.items():
+        best_table, best_score = group[0]
+        if name == best_table.name:
+            results.append(SearchResult(name=name, score=best_score, description=best_table.description))
+            continue
+        description = next((table.description for table, _ in group if table.description), None)
+        best_matches = tuple(table.short_name for table, _ in group[:MAX_BEST_MATCHES])
+        results.append(SearchResult(name=name, score=best_score, description=description, best_matches=best_matches))
+    return results[:top_k]
 
 
 def format_description(description: Optional[str]) -> str:
