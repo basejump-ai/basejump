@@ -19,11 +19,11 @@ from sql_guardrails import (
     Schema,
     SourceColumn,
     Table,
+    ValueSearch,
     fuzzy_pattern,
     validate_sql,
 )
 from sql_guardrails.quoting import exact_spelling
-from sql_guardrails.validate import ValueSearch
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlglot import exp
 
