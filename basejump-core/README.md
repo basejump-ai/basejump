@@ -47,6 +47,7 @@ Basejump would not be possible without all of the open source projects it is bui
 - [Llama Index](https://github.com/run-llama/llama_index): For AI data agents
 - [SQLAlchemy](https://github.com/sqlalchemy/sqlalchemy): For database inspection and connections
 - [SQLGlot](https://github.com/tobymao/sqlglot): SQL query parsing
+- [sql-guardrails](https://github.com/basejump-ai/sql-guardrails): Checks the SQL the AI writes (tables, columns and filter values) before it runs
 
 ## Supported Databases
 The following databases are currently supported. If you don't see one, submit a PR to get yours added:
