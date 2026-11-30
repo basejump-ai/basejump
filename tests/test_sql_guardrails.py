@@ -231,6 +231,7 @@ def sql_tool() -> SQLRunnerTool:
     tool.stuck_in_loop_ct = 0
     tool.col_check_ct = 0
     tool.provided_sample_vals = False
+    tool.select_sample_values = False
     tool.verbose = False
     tool.llm = SimpleNamespace()  # type: ignore[assignment]
     tool.chat_metadata = SimpleNamespace(semcache_response=None)  # type: ignore[assignment]
@@ -293,8 +294,10 @@ def test_sql_tool_plans_before_checking_filter_values():
     assert calls == []
 
 
-def test_sql_tool_falls_back_to_sample_values_when_filters_cannot_be_verified():
+@pytest.mark.parametrize("select_sample_values", [True, False])
+def test_sql_tool_falls_back_to_sample_values_when_filters_cannot_be_verified(select_sample_values):
     tool = sql_tool()
+    tool.select_sample_values = select_sample_values
     sample_calls = []
 
     async def verify_filter_values(sql_query, before_fetch=None):
@@ -316,6 +319,11 @@ def test_sql_tool_falls_back_to_sample_values_when_filters_cannot_be_verified():
     tool.run_ai_sql_query = run_ai_sql_query  # type: ignore[method-assign]
     sql_query = "SELECT name FROM sales_nw.customers WHERE state = 'Cal'"
     with mock.patch("basejump.core.service.agents.tools.sql.runner.SQLSampler", FakeSampler):
+        if not select_sample_values:
+            # Sampling is off, so the client database is not sampled and the query runs
+            assert asyncio.run(tool.run_sql(sql_query)) == "ran"
+            assert sample_calls == []
+            return
         msg = asyncio.run(tool.run_sql(sql_query))
         assert "Values: CA, NY" in msg
         assert sample_calls == [sql_query]
