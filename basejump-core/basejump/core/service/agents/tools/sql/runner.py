@@ -4,6 +4,7 @@ from typing import Optional
 from llama_index.core.llms.function_calling import FunctionCallingLLM
 from llama_index.core.tools import FunctionTool
 from llama_index.core.tools.function_tool import create_tool_metadata
+from sql_guardrails import QuerySimilarity, SQLGuardrailsError, compare_queries
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from basejump.core.common.config.logconfig import set_logging
@@ -20,7 +21,6 @@ from basejump.core.service.agents.memory.semantic import SemanticMemory
 from basejump.core.service.agents.message import ChatMessageHandler
 from basejump.core.service.agents.tools import utils as tool_utils
 from basejump.core.service.agents.tools.base import BaseTool
-from basejump.core.service.agents.tools.sql import similarity
 from basejump.core.service.agents.tools.sql.guardrails import SQLGuardrails
 from basejump.core.service.agents.tools.sql.sampler import SQLSampler
 from basejump.core.service.agents.utils import get_title_description
@@ -201,10 +201,8 @@ After stating your plan, do one of the following:
                 self.stuck_in_loop_ct = 0
             logger.warning("Stuck in loop ct: %s", self.stuck_in_loop_ct)
             try:
-                sql_similarity = similarity.compare_sql_queries(
-                    sql_source=self.prior_sql_query, sql_target=sql_query, dialect=self.sqlglot_dialect
-                )
-                if sql_similarity not in [enums.SQLSimilarityLabel.IDENTICAL, enums.SQLSimilarityLabel.EQUIVALENT]:
+                sql_similarity = compare_queries(self.prior_sql_query, sql_query, self.sqlglot_dialect)
+                if sql_similarity not in [QuerySimilarity.IDENTICAL, QuerySimilarity.EQUIVALENT]:
                     self.sql_query_created = False  # Check query again if using different tables
                     self.prior_sql_query = sql_query
             except Exception as e:
@@ -234,10 +232,14 @@ After reviewing, run this tool again to run your original or updated SQL query."
     async def _check_semantic_cache(self, sql_query: str):
         if self.chat_metadata.semcache_response:
             # A query that differs from the semantically cached one only in its WHERE clause is still verified
-            comparison = similarity.compare_sql_queries_no_where_clause(
-                query1=self.chat_metadata.semcache_response.sql_query, query2=sql_query, dialect=self.sqlglot_dialect
-            )
-            if comparison == enums.SQLSimilarityLabel.IDENTICAL:
+            try:
+                comparison = compare_queries(
+                    self.chat_metadata.semcache_response.sql_query, sql_query, self.sqlglot_dialect, ignore_where=True
+                )
+            except SQLGuardrailsError as e:
+                logger.warning("Failed comparing the SQL query with the semantically cached one: %s", str(e))
+                comparison = None
+            if comparison is QuerySimilarity.IDENTICAL:
                 logger.info("Found verified similar SQL Query from semantic cache")
             else:
                 self.chat_metadata.semcache_response.verified = False

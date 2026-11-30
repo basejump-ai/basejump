@@ -1,4 +1,4 @@
-from . import guardrails, retriever, runner, sampler, similarity
+from . import guardrails, retriever, runner, sampler
 from .base import *  # noqa
 
-__all__ = ["guardrails", "retriever", "runner", "sampler", "similarity"]
+__all__ = ["guardrails", "retriever", "runner", "sampler"]
