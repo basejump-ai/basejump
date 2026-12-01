@@ -81,6 +81,79 @@ async def get_table_info_from_vector_db(
     return db_table_info
 
 
+# The most table names looked up in one search of the index, to keep its query and its reply to a moderate size
+TABLE_INFO_NAMES_PER_SEARCH = 500
+
+
+async def get_table_info_by_name(
+    index_name: str,
+    table_names: list[str],
+    db_uuid: uuid.UUID,
+    client_uuid: uuid.UUID,
+    redis_client_async: RedisAsync,
+) -> dict[str, str]:
+    """Get the stored table info of the named tables of a database, keyed by table name.
+
+    Tables are looked up by name instead of by node ID, since the tables of a demo database are stored in the index
+    under the demo client's table UUIDs. A table that is not in the index is left out of the result.
+    """
+    if not table_names:
+        return {}
+    table_info: dict[str, str] = {}
+    for start in range(0, len(table_names), TABLE_INFO_NAMES_PER_SEARCH):
+        end = start + TABLE_INFO_NAMES_PER_SEARCH
+        table_info.update(
+            await _search_table_info_by_name(
+                index_name=index_name,
+                table_names=table_names[start:end],
+                db_uuid=db_uuid,
+                client_uuid=client_uuid,
+                redis_client_async=redis_client_async,
+            )
+        )
+    return table_info
+
+
+async def _search_table_info_by_name(
+    index_name: str,
+    table_names: list[str],
+    db_uuid: uuid.UUID,
+    client_uuid: uuid.UUID,
+    redis_client_async: RedisAsync,
+) -> dict[str, str]:
+    token_escaper = TokenEscaper()
+    names_esc = "|".join(token_escaper.escape(table_name) for table_name in table_names)
+    search_str = " ".join(
+        [
+            f"(@name:{{{names_esc}}})",
+            f"(@db_uuid:{{{token_escaper.escape(str(db_uuid))}}})",
+            f"(@client_uuid:{{{token_escaper.escape(str(client_uuid))}}})",
+            f"(@vector_type:{{{token_escaper.escape(enums.VectorSourceType.TABLE.value)}}})",
+        ]
+    )
+    logger.debug(f"Redis search using index name: {index_name} \n Redis search using search str: {search_str}")
+
+    async def search(limit: int):
+        return await redis_client_async.ft(index_name).search(
+            Query(search_str).return_field("_node_content").paging(0, limit)
+        )
+
+    # Redis returns 10 documents unless asked for more
+    result = await search(max(len(table_names), 10))
+    if result.total > len(result.docs):
+        # More matches than names, as when the index matches a name in another case as well. The matches have no
+        # order, so they are all read again at once: a second page could repeat some and leave others out.
+        result = await search(result.total)
+    requested = set(table_names)
+    table_info: dict[str, str] = {}
+    for doc in result.docs:
+        metadata = json.loads(doc._node_content)["metadata"]
+        # Tag fields match in any case, so a table whose name differs only in case is not one that was asked for
+        if metadata.get("name") in requested and metadata.get("table_info"):
+            table_info[metadata["name"]] = metadata["table_info"]
+    return table_info
+
+
 async def delete_nodes(client_id: int, node_uuids: list[uuid.UUID], redis_client_async: RedisAsync):
     index_name = get_index_name(client_id=client_id)
     schema = IndexSchema.from_dict(
