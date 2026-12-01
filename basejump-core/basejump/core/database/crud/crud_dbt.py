@@ -4,7 +4,7 @@ import operator
 import re
 from typing import Any, Callable, Optional
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
@@ -204,6 +204,27 @@ async def get_dbt_project_info(db: AsyncSession, db_id: int) -> Optional[DbtProj
 
 async def is_dbt_sourced(db: AsyncSession, db_id: int) -> bool:
     return await get_dbt_project_info(db=db, db_id=db_id) is not None
+
+
+async def has_dbt_code(db: AsyncSession, db_id: int) -> bool:
+    """Whether the dbt project of a database has code stored for any relation, compiled or as written.
+
+    A project without any, such as one made only of sources and seeds or indexed from a manifest that leaves the
+    code out, has nothing for the dbt code tool to show.
+    """
+
+    def has_text(column):
+        # Code that is only whitespace counts as none, as it does when the tool shows a relation
+        return func.trim(func.coalesce(column, ""), " \t\n\r") != ""
+
+    stmt = (
+        select(DbtRelationInfo.unique_id)
+        .filter_by(db_id=db_id)
+        .where(or_(has_text(DbtRelationInfo.compiled_code), has_text(DbtRelationInfo.raw_code)))
+        .limit(1)
+    )
+    result = await db.execute(stmt)
+    return result.first() is not None
 
 
 async def get_dbt_project(db: AsyncSession, db_id: int, include_code: bool = False) -> Optional[DbtProject]:
