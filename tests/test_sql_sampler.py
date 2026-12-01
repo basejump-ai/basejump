@@ -281,3 +281,64 @@ def test_column_values_position_past_last_column_raises():
 def test_column_values_empty_result_any_position():
     result = query_result_df(["name", "state"], [])
     assert db_utils.get_query_column_values(query_result=result, column_index=1) == []
+
+
+# The columns a query reads
+
+
+def column_strs(columns: list[sch.DBColumn]) -> list[str]:
+    return [db_utils.get_column_str(column) for column in columns]
+
+
+def sampler(dialect: str = "postgres") -> SQLSampler:
+    return SQLSampler(sqlglot_dialect=dialect, conn_params=SimpleNamespace())  # type: ignore[arg-type]
+
+
+def test_query_columns_are_traced_through_aliases_ctes_and_subqueries():
+    sql_query = """
+        WITH recent AS (SELECT o.customer_id, o.amount AS amt FROM sales.orders o WHERE o.status = 'open')
+        SELECT c.name, SUM(r.amt) FROM sales.customers c
+        JOIN recent r ON r.customer_id = c.customer_id
+        WHERE c.state IN (SELECT state FROM sales.regions WHERE region = 'West')
+        GROUP BY c.name
+    """
+    assert column_strs(sampler().get_query_columns(sql_query)) == [
+        "sales.orders.customer_id",
+        "sales.orders.amount",
+        "sales.orders.status",
+        "sales.regions.state",
+        "sales.regions.region",
+        "sales.customers.name",
+        "sales.customers.customer_id",
+        "sales.customers.state",
+    ]
+
+
+def test_where_clause_columns():
+    sql_query = (
+        "SELECT c.name FROM sales.customers c JOIN sales.orders o ON o.customer_id = c.customer_id "
+        "WHERE LOWER(c.state) = 'ca' AND CAST(o.amount AS INT) > 5 AND c.state <> 'NY'"
+    )
+    assert column_strs(sampler().get_where_clause_columns(sql_query)) == [
+        "sales.customers.state",
+        "sales.orders.amount",
+    ]
+
+
+def test_columns_of_a_query_without_a_where_clause():
+    assert sampler().get_where_clause_columns("SELECT name FROM customers") == []
+    assert column_strs(sampler().get_query_columns("SELECT name FROM customers")) == ["customers.name"]
+
+
+def test_columns_keep_the_spelling_of_the_query():
+    assert column_strs(sampler("snowflake").get_query_columns('SELECT "Name", state FROM Sales.Customers')) == [
+        "Sales.Customers.Name",
+        "Sales.Customers.state",
+    ]
+
+
+@pytest.mark.parametrize("sql_query", ["SELEC name FRM customers", "SELECT 1; SELECT 2", ""])
+def test_queries_that_cannot_be_analysed_have_no_columns(sql_query):
+    assert sampler().get_query_columns(sql_query) == []
+    assert sampler().get_where_clause_columns(sql_query) == []
+    assert asyncio.run(sampler().get_select_sample_values(sql_query)) == (None, None)

@@ -4,6 +4,7 @@ from typing import Optional
 from llama_index.core.llms.function_calling import FunctionCallingLLM
 from llama_index.core.tools import FunctionTool
 from llama_index.core.tools.function_tool import create_tool_metadata
+from sql_guardrails import QuerySimilarity, SQLGuardrailsError, compare_queries
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from basejump.core.common.config.logconfig import set_logging
@@ -20,9 +21,8 @@ from basejump.core.service.agents.memory.semantic import SemanticMemory
 from basejump.core.service.agents.message import ChatMessageHandler
 from basejump.core.service.agents.tools import utils as tool_utils
 from basejump.core.service.agents.tools.base import BaseTool
-from basejump.core.service.agents.tools.sql.parser import SQLParser
+from basejump.core.service.agents.tools.sql.guardrails import SQLGuardrails
 from basejump.core.service.agents.tools.sql.sampler import SQLSampler
-from basejump.core.service.agents.tools.sql.validator import SQLValidator
 from basejump.core.service.agents.utils import get_title_description
 
 logger = set_logging(handler_option="stream", name=__name__)
@@ -31,6 +31,10 @@ STUCK_IN_LOOP_MAX_CT = 3
 
 
 class SQLRunnerTool(BaseTool):
+    # The last query that passed the checks, and the query to run for it: the same query, with the names the
+    # database only finds spelled exactly quoted
+    checked_sql_query: Optional[tuple[str, str]] = None
+
     def __init__(
         self,
         db: AsyncSession,
@@ -71,16 +75,13 @@ class SQLRunnerTool(BaseTool):
         self.stuck_in_loop_ct = 0
         self.col_check_ct = 0
         self.provided_sample_vals = False
-        self.validator = SQLValidator(
+        self.guardrails = SQLGuardrails(
             db=self.db,
             sqlglot_dialect=self.sqlglot_dialect,
             conn_id=self.conn_id,
             schemas=self.schemas,
-            verbose=self.verbose,
             conn_params=self.client_conn_params,
-            service_context=self.service_context,
-            chat_metadata=chat_metadata,
-            prompt_metadata=prompt_metadata,
+            verbose=self.verbose,
         )
 
     async def get_tools(self) -> list[FunctionTool]:
@@ -165,27 +166,30 @@ After stating your plan, do one of the following:
 """
         return sql_query_example_prompt + initial_instructions + intermediate_instructions + final_instructions
 
-    async def _check_hallucinations(self, sql_query: str):
-        # Check for any hallucinated tables
-        msg = await self.validator.check_all_tables(sql_query=sql_query)
-        if msg:
-            return msg
-        logger.info("No hallucinated tables")
+    def _sql_query_to_run(self, sql_query: str) -> str:
+        """The checked version of the query: with the names the database only finds spelled exactly quoted"""
+        if self.checked_sql_query and self.checked_sql_query[0] == sql_query:
+            return self.checked_sql_query[1]
+        return sql_query
 
-        # Check for any hallucinated columns
+    async def _check_hallucinations(self, sql_query: str) -> Optional[str]:
+        """Return feedback for the LLM if the query uses tables or columns that do not exist or selects *"""
+        self.checked_sql_query = None
         try:
-            sql_query = await self.validator.validate_all_columns(sql_query=sql_query)
-            logger.info("Validated sql query: %s", sql_query)
-        except (
-            Exception,
-            errors.StarQueryError,
-            errors.ColumnCapitalizationError,
-            errors.HallucinatedColumnError,
-            errors.SQLParseError,
-        ) as e:
-            logger.error("Here is the error from validate_all_columns: %s", str(e))
+            result = await self.guardrails.check(sql_query)
+        except Exception as e:
+            logger.error("Checking the tables and columns of the SQL query failed: %s", str(e))
             return str(e)
-        logger.info("No hallucinated columns")
+        if not result.ok:
+            feedback = result.feedback(include_warnings=False)
+            logger.warning("The SQL query did not pass the table and column checks: %s", feedback)
+            return feedback
+        corrected_sql_query = result.corrected_sql or sql_query
+        if corrected_sql_query != sql_query:
+            logger.info("Quoted the names that must be spelled exactly: %s", corrected_sql_query)
+        self.checked_sql_query = (sql_query, corrected_sql_query)
+        logger.info("No hallucinated tables or columns")
+        return None
 
     async def _check_prior_sql(self, sql_query: str):
         if self.prior_sql_query:
@@ -197,17 +201,16 @@ After stating your plan, do one of the following:
                 self.stuck_in_loop_ct = 0
             logger.warning("Stuck in loop ct: %s", self.stuck_in_loop_ct)
             try:
-                sql_similarity = SQLParser.compare_sql_queries(
-                    sql_source=self.prior_sql_query, sql_target=sql_query, dialect=self.sqlglot_dialect
-                )
-                if sql_similarity not in [enums.SQLSimilarityLabel.IDENTICAL, enums.SQLSimilarityLabel.EQUIVALENT]:
+                sql_similarity = compare_queries(self.prior_sql_query, sql_query, self.sqlglot_dialect)
+                if sql_similarity not in [QuerySimilarity.IDENTICAL, QuerySimilarity.EQUIVALENT]:
                     self.sql_query_created = False  # Check query again if using different tables
                     self.prior_sql_query = sql_query
             except Exception as e:
                 logger.warning("Failed comparing sql queries: %s", str(e))
 
     async def _handle_unverified_columns(self, sql_query: str):
-        if self.provided_sample_vals:
+        # Sampling the client database is opt-in, here as for the SELECT sample values
+        if self.select_sample_values and not self.provided_sample_vals:
             # Get where clause sample values as a backup if column check fails
             try:
                 sampler = SQLSampler(sqlglot_dialect=self.sqlglot_dialect, conn_params=self.client_conn_params)
@@ -229,13 +232,37 @@ After reviewing, run this tool again to run your original or updated SQL query."
 
     async def _check_semantic_cache(self, sql_query: str):
         if self.chat_metadata.semcache_response:
-            await self.validator.check_query_where_clause(
-                self.chat_metadata.semcache_response.sql_query, query2=sql_query
-            )
+            # A query that differs from the semantically cached one only in its WHERE clause is still verified
+            try:
+                comparison = compare_queries(
+                    self.chat_metadata.semcache_response.sql_query, sql_query, self.sqlglot_dialect, ignore_where=True
+                )
+            except SQLGuardrailsError as e:
+                logger.warning("Failed comparing the SQL query with the semantically cached one: %s", str(e))
+                comparison = None
+            if comparison is QuerySimilarity.IDENTICAL:
+                logger.info("Found verified similar SQL Query from semantic cache")
+            else:
+                self.chat_metadata.semcache_response.verified = False
             if self.chat_metadata.semcache_response:  # check again after checking the query where clause
                 self.check_strict_mode()
         else:
             self.check_strict_mode()
+
+    async def _send_verifying_filters_message(self) -> None:
+        handler = ChatMessageHandler(
+            prompt_metadata=self.prompt_metadata,
+            chat_metadata=self.chat_metadata,
+            redis_client_async=self.service_context.redis_client_async,
+            verbose=self.verbose,
+        )
+        await handler.create_message(
+            db=self.db,
+            role=sch.MessageRole.ASSISTANT,
+            content="Verifying query filters...",
+            msg_type=enums.MessageType.THOUGHT,
+        )
+        await handler.send_api_message()
 
     async def _verify_sql_query(self, sql_query: str) -> Optional[str]:
         # Check for hallucinations
@@ -261,7 +288,9 @@ After reviewing, run this tool again to run your original or updated SQL query."
         # Verify the where clause
         logger.info("Verifying column values")
         try:
-            llm_feedback = await self.validator.verify_where_clause_distinct_values(sql_query=sql_query)
+            llm_feedback = await self.guardrails.verify_filter_values(
+                sql_query=self._sql_query_to_run(sql_query), before_fetch=self._send_verifying_filters_message
+            )
             if llm_feedback:
                 logger.info("Here is the llm feedback for the where clause: %s", llm_feedback)
                 self.col_check_ct += 1
@@ -282,7 +311,7 @@ After reviewing, run this tool again to run your original or updated SQL query."
         """Return a message for the LLM if the SQL, once its jinja is rendered, is not a single read-only query.
 
         ClientQueryRunner enforces the same check before anything is run, so this is not the only guard. Running
-        it first keeps the validator from running its own queries for SQL that will be rejected anyway.
+        it first keeps the SQL checks from running their own queries for SQL that will be rejected anyway.
         """
         try:
             rendered_sql_query = TableManager.render_query_jinja(jinja_str=sql_query, schemas=self.schemas)
@@ -302,8 +331,9 @@ After reviewing, run this tool again to run your original or updated SQL query."
         # NOTE: Need to save the chat history at this point so the report history has a reference
 
         try:
-            logger.info("Running AI SQL query: %s", sql_query)
-            query_result_str = await self.run_ai_sql_query(sql_query=sql_query)
+            sql_query_to_run = self._sql_query_to_run(sql_query)
+            logger.info("Running AI SQL query: %s", sql_query_to_run)
+            query_result_str = await self.run_ai_sql_query(sql_query=sql_query_to_run)
         except sch.SQLTimeoutError as e:
             # The query's own time limit, which has already cancelled the statement on the client database
             logger.error(str(e))

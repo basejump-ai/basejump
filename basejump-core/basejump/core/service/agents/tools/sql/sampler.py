@@ -1,15 +1,14 @@
 from typing import Optional
 
 import pandas as pd
-from sqlglot import errors as sqlglot_errors
-from sqlglot import exp, parse_one
+from sql_guardrails import AnalysisError, QueryLineage, SourceColumn, analyze_lineage
+from sql_guardrails.lineage import Usage
+from sqlglot import parse_one
 
 from basejump.core.common.config.logconfig import set_logging
 from basejump.core.database import utils as db_utils
 from basejump.core.database.client.query import ClientQueryRunner
-from basejump.core.models import errors
 from basejump.core.models import schemas as sch
-from basejump.core.service.agents.tools.sql.parser import SQLParser
 
 logger = set_logging(handler_option="stream", name=__name__)
 
@@ -21,27 +20,49 @@ def format_sample_value(value) -> str:
     return str(value)
 
 
+def to_db_column(column: SourceColumn) -> sch.DBColumn:
+    return sch.DBColumn(column_name=column.column, table_name=column.table, schema_name=column.schema)
+
+
 class SQLSampler:
     def __init__(self, sqlglot_dialect: str, conn_params: sch.SQLDBSchema, verbose: bool = False):
         self.sqlglot_dialect = sqlglot_dialect
         self.conn_params = conn_params
         self.verbose = verbose
 
+    def _get_lineage(self, sql_query: str) -> Optional[QueryLineage]:
+        try:
+            return analyze_lineage(sql_query, self.sqlglot_dialect)
+        except AnalysisError as e:
+            logger.warning("Could not find the columns of the SQL query for sample values: %s", e.reason)
+            return None
+
+    def get_query_columns(self, sql_query: str) -> list[sch.DBColumn]:
+        """Every table column the query reads"""
+        lineage = self._get_lineage(sql_query)
+        if lineage is None:
+            return []
+        return [to_db_column(column) for column in lineage.source_columns()]
+
+    def get_where_clause_columns(self, sql_query: str) -> list[sch.DBColumn]:
+        """The table columns the WHERE clauses of the query read"""
+        lineage = self._get_lineage(sql_query)
+        if lineage is None:
+            return []
+        sources: dict[str, SourceColumn] = {}
+        for reference in lineage.columns:
+            if reference.usage is Usage.WHERE:
+                for source in reference.sources:
+                    sources.setdefault(source.qualified_name.casefold(), source)
+        return [to_db_column(column) for column in sources.values()]
+
     async def get_select_sample_values(self, sql_query: str) -> tuple[Optional[list[str]], Optional[str]]:
         """Get sample values for the LLM"""
-        try:
-            logger.info("Here is the SQL query to parse: %s", sql_query)
-            parser = SQLParser(sqlglot_dialect=self.sqlglot_dialect, verbose=self.verbose)
-            columns_base = parser.get_fully_qualified_col_names(
-                sql_query=sql_query, dialect=self.sqlglot_dialect, ancestor_to_filter=exp.Select
-            )
-            columns = [db_utils.get_column_str(column) for column in columns_base]
-        except (errors.SQLParseError, sqlglot_errors.ParseError) as e:
-            logger.warning("SQLglot failed parsing for select statement example values: %s", str(e))
+        logger.info("Here is the SQL query to parse: %s", sql_query)
+        columns_base = self.get_query_columns(sql_query)
+        if not columns_base:
             return None, None
-
-        if not columns:
-            return None, None
+        columns = [db_utils.get_column_str(column) for column in columns_base]
         col_samples = await self.get_column_sample_values(columns=columns_base)
         return columns, col_samples
 
@@ -97,14 +118,13 @@ class SQLSampler:
 
         Notes
         -----
-        This has been replaced by get_where_clause_distinct_values since both are providing
+        This is the fallback for SQLGuardrails.verify_filter_values since both are providing
         guidance on how to correct the SQL query, but the distinct values approach is preferred
         since it will result in enforced correct filters as opposed to suggesting them like the
         sample values does. However, the sample values is more performant since it's not running
         a distinct to get values in the database.
         """
-        parser = SQLParser(sqlglot_dialect=self.sqlglot_dialect, verbose=self.verbose)
-        columns = await parser.get_where_clause_columns(sql_query=sql_query)
+        columns = self.get_where_clause_columns(sql_query)
         if not columns:
             return None
         col_samples = await self.get_column_sample_values(columns=columns)
