@@ -423,6 +423,45 @@ def test_names_are_matched_in_any_case_in_the_order_asked_for_without_duplicates
     assert not_found == ["sales.nope"]
 
 
+def test_a_name_in_its_exact_case_matches_that_table_when_another_differs_only_in_case():
+    tables = catalog(["sales.Orders", "sales.orders", "sales.Refunds"])
+    for name in ["sales.Orders", "sales.orders"]:
+        found, not_found = table_catalog.resolve_table_names([name], tables)
+        assert [item.name for item in found] == [name]
+        assert not_found == []
+    # A name in neither case reads as both tables, so it is neither
+    assert table_catalog.resolve_table_names(["SALES.ORDERS", "sales.refunds"], tables) == (
+        [tables[2]],
+        ["SALES.ORDERS"],
+    )
+
+
+def test_a_family_name_in_its_exact_case_matches_that_family_when_another_differs_only_in_case():
+    tables = catalog(["web.Events_2021", "web.Events_2022", "web.events_2021", "web.events_2022"])
+    found, not_found = table_catalog.resolve_table_names(["web.events_*", "web.Events_*", "WEB.EVENTS_*"], tables)
+    assert [item.name for item in found] == ["web.events_*", "web.Events_*"]
+    assert not_found == ["WEB.EVENTS_*"]
+
+
+def test_a_rendered_name_wins_over_a_stored_name_that_reads_the_same():
+    rendered = CatalogTable(name="prod.orders", stored_name="{{ env }}.orders")
+    stored = CatalogTable(name="other.orders", stored_name="PROD.ORDERS")
+    assert table_catalog.resolve_table_names(["prod.orders"], [stored, rendered])[0] == [rendered]
+    assert table_catalog.resolve_table_names(["PROD.ORDERS"], [stored, rendered])[0] == [stored]
+    assert table_catalog.resolve_table_names(["Prod.Orders"], [stored, rendered])[0] == [rendered]
+
+
+async def test_get_table_schemas_returns_the_table_in_the_case_asked_for():
+    indexed = {"sales.Orders": "Orders", "sales.orders": "Orders"}
+    harness = Harness(permitted=list(indexed), indexed=indexed, descriptions={})
+    harness.table_info["sales.Orders"] = other_columns("sales.Orders", "legacy_id")
+    output = await harness.get_table_schemas(["sales.Orders"])
+    assert harness.fetches[0]["table_names"] == ["sales.Orders"]
+    assert "column_name: legacy_id" in output and "column_name: customer_id" not in output
+    output = await harness.get_table_schemas(["sales.orders"])
+    assert "column_name: customer_id" in output and "column_name: legacy_id" not in output
+
+
 def test_family_name_matches_the_family_and_a_made_up_wildcard_matches_nothing():
     tables = catalog(["web.events_20210101", "web.events_20210102", "web.pages"])
     found, not_found = table_catalog.resolve_table_names(["WEB.EVENTS_*", "web.*", "web.pa*"], tables)
@@ -476,13 +515,29 @@ async def test_list_tool_renders_templated_schema_names():
     assert (await harness.tool.list_tables(schema_name="PROD")).split("\n")[1:] == ["prod.orders"]
 
 
-async def test_list_tool_halts_on_a_schema_without_jinja_values():
+UNRESOLVED_NOTE = f"1 table is left out because it can't be queried. Tell the user: {constants.UNRESOLVED_JINJA}"
+
+
+async def test_list_tool_leaves_out_a_table_of_a_schema_without_jinja_values_and_says_so():
     schema = sch.DBSchema(schema_nm="{{ env }}")
     harness = Harness(permitted=["{{ env }}.orders", "public.users"], schemas=[schema])
-    with pytest.raises(Exception, match=re.escape(constants.UNRESOLVED_JINJA)):
-        await harness.tool.list_tables()
-    # Tables that can be queried are still listed when the others are filtered out
-    assert (await harness.tool.list_tables(schema_name="public")).split("\n")[1:] == ["public.users"]
+    assert (await harness.tool.list_tables()).split("\n") == [
+        "1 table, one per line:",
+        "public.users",
+        "",
+        UNRESOLVED_NOTE,
+    ]
+    assert "{{ env }}" not in await harness.tool.list_tables(name_contains="orders")
+
+
+async def test_search_leaves_out_a_table_of_a_schema_without_jinja_values_and_says_so():
+    schema = sch.DBSchema(schema_nm="{{ env }}")
+    indexed = {"{{ env }}.orders": "Customer orders", "public.users": "Customer accounts"}
+    harness = Harness(permitted=list(indexed), schemas=[schema], indexed=indexed, descriptions={})
+    output = await harness.tool.search_tables(queries=["customer orders"])
+    assert searched_names(harness.store) == {"public.users"}
+    assert search_sections(output)["customer orders"] == ["1. public.users (score 0.500)"]
+    assert UNRESOLVED_NOTE in output.split("\n\n")
 
 
 # === Search tool ===
@@ -591,6 +646,23 @@ async def test_get_sql_tables_drops_a_table_the_index_matches_in_another_case():
     )
     assert any("sales.orders" in table for table in tables)
     assert not any("SALES.ORDERS" in table for table in tables)
+
+
+async def test_get_sql_tables_retrieves_the_names_passed_when_the_filters_have_no_names():
+    """As the retrieval benchmark does, whose filters are of a whole database"""
+    harness = Harness()
+    tool = harness.tool
+    tool.catalog_tables = []
+    filters = tool.build_table_metadata_filters(table_names=[], db_uuid=DB_UUID, client_uuid=CLIENT_UUID)
+    tool.filters = filters
+    sql_retriever = tool.setup_sql_retriever(top_k=30, permitted_names=INDEXED)
+    tables = await tool.get_sql_tables_helper(inquiry="customer orders with totals", sql_retriever=sql_retriever)
+    assert any("sales.orders" in table for table in tables)
+    # Without names, the tables of the catalog are the ones permitted, and here there are none
+    with pytest.raises(errors.NoRelevantTables):
+        await tool.get_sql_tables_helper(
+            inquiry="customer orders with totals", sql_retriever=tool.setup_sql_retriever(top_k=30)
+        )
 
 
 async def test_search_schema_argument_restricts_the_search():
@@ -744,7 +816,8 @@ async def test_get_table_schemas_of_only_tables_that_are_not_permitted_reads_not
 async def test_get_table_schemas_of_a_family_returns_one_member_and_the_names_of_all():
     harness = Harness()
     output = await harness.get_table_schemas(["web.events_*"])
-    assert harness.fetches[0]["table_names"] == ["web.events_20210101"]
+    # Every member is read, to compare their columns
+    assert harness.fetches[0]["table_names"] == ["web.events_20210101", "web.events_20210102", "web.events_20210103"]
     assert harness.table_info["web.events_20210101"].rstrip() in output
     assert "table_name: web.events_20210102" not in output
     assert (
@@ -757,12 +830,122 @@ async def test_get_table_schemas_of_a_large_family_names_its_first_and_last_memb
     names = [f"web.events_202101{day:02d}" for day in range(1, 32)]
     harness = Harness(permitted=names, indexed={name: "Click events" for name in names})
     output = await harness.get_table_schemas(["web.events_*"])
-    assert harness.fetches[0]["table_names"] == ["web.events_20210101"]
+    assert harness.fetches[0]["table_names"] == names
     assert (
         "# web.events_* is 31 tables with the columns of web.events_20210101 above "
         "(events_20210101 ... events_20210131)"
     ) in output.split("\n")
     assert "events_20210102" not in output
+
+
+def other_columns(name: str, column_name: str) -> str:
+    table = sch.SQLTable(
+        table_name=name,
+        full_table_name=name,
+        table_schema=name.rpartition(".")[0],
+        columns=[sch.SQLTableColumn(column_name=column_name, column_type="TEXT")],
+    )
+    return TableManager.format_table_info(table)
+
+
+async def test_get_table_schemas_of_a_family_shows_each_set_of_columns_its_members_have():
+    names = [f"fec.contributions_{year}" for year in range(2012, 2022)]
+    harness = Harness(permitted=names, indexed={name: "Contributions" for name in names})
+    for name in names[5:8]:
+        harness.table_info[name] = other_columns(name, "employer")
+    harness.table_info[names[9]] = other_columns(names[9], "occupation")
+    output = await harness.get_table_schemas(["fec.contributions_*"])
+    lines = output.split("\n")
+    # The largest group is first. Its members are not consecutive, so the first of them are named.
+    assert (
+        "# fec.contributions_* is 10 tables. 6 tables have the columns of fec.contributions_2012 above "
+        "(contributions_2012, contributions_2013, contributions_2014, contributions_2015, contributions_2016 "
+        "and 1 more)"
+    ) in lines
+    assert (
+        "# fec.contributions_* is 10 tables. 3 tables have the columns of fec.contributions_2017 above "
+        "(contributions_2017, contributions_2018, contributions_2019)"
+    ) in lines
+    assert (
+        "# fec.contributions_* is 10 tables. 1 table has the columns of fec.contributions_2021 above "
+        "(contributions_2021)"
+    ) in lines
+    assert output.index("column_name: customer_id") < output.index("column_name: employer")
+    assert output.index("column_name: employer") < output.index("column_name: occupation")
+    assert "with the columns of" not in output
+
+
+async def test_get_table_schemas_of_a_family_shows_three_sets_of_columns_and_counts_the_rest(monkeypatch):
+    names = [f"s.t_{year}" for year in range(2001, 2006)]
+    harness = Harness(permitted=names, indexed={name: "T" for name in names})
+    for idx, name in enumerate(names[1:]):
+        harness.table_info[name] = other_columns(name, f"column_{idx}")
+    output = await harness.get_table_schemas(["s.t_*"])
+    assert [name for name in names if f"table_name: {name}\n" in output] == names[:3]
+    assert "# 2 other tables have other columns. Ask for the tables of s.t_* by name to get their columns." in output
+
+
+def test_members_of_a_family_alike_but_for_their_names_and_descriptions_have_the_same_columns():
+    family = TableFamily(name="s.t_*", members=tuple(catalog(["s.t_2001", "s.t_2002", "s.t_2003"])))
+    info = {"s.t_2001": table_info("s.t_2001", "First"), "s.t_2002": table_info("s.t_2002", "Second\ncolumns: none")}
+    groups, missing = table_catalog.group_members_by_columns(family=family, table_info=info)
+    assert [[member.name for member in group] for group in groups] == [["s.t_2001", "s.t_2002"]]
+    assert [member.name for member in missing] == ["s.t_2003"]
+
+
+def test_consecutive_members_of_a_family_are_named_by_their_first_and_last():
+    members = catalog([f"s.t_{year}" for year in range(2001, 2021)])
+    family = TableFamily(name="s.t_*", members=tuple(members))
+    assert table_catalog.format_member_names(members[3:10], family) == "t_2004 ... t_2010"
+    assert table_catalog.format_member_names(members[0:12:2], family) == (
+        "t_2001, t_2003, t_2005, t_2007, t_2009 and 1 more"
+    )
+
+
+async def test_get_table_schemas_of_a_family_uses_a_member_that_is_in_the_index():
+    indexed = {name: text for name, text in INDEXED.items() if name != "web.events_20210101"}
+    harness = Harness(indexed=indexed)
+    output = await harness.get_table_schemas(["web.events_*"])
+    lines = output.split("\n")
+    assert lines[0].startswith("No columns are stored for: web.events_20210101. ")
+    assert harness.table_info["web.events_20210102"].rstrip() in output
+    assert (
+        "# web.events_* is 3 tables. 2 tables have the columns of web.events_20210102 above "
+        "(events_20210102, events_20210103)"
+    ) in lines
+
+
+async def test_get_table_schemas_of_a_family_counts_many_members_missing_from_the_index():
+    names = [f"web.events_202101{day:02d}" for day in range(1, 11)]
+    harness = Harness(permitted=names, indexed={name: "Click events" for name in names[6:]})
+    output = await harness.get_table_schemas(["web.events_*"])
+    assert output.split("\n")[0].startswith("No columns are stored for: 6 tables of web.events_*. ")
+    assert "4 tables have the columns of web.events_20210107 above" in output
+
+
+async def test_get_table_schemas_of_a_family_with_no_member_in_the_index_reports_the_family():
+    indexed = {name: text for name, text in INDEXED.items() if not name.startswith("web.events_")}
+    harness = Harness(indexed=indexed)
+    output = await harness.get_table_schemas(["web.events_*"])
+    assert output.startswith("No table columns to return.\nNo columns are stored for: web.events_*. ")
+
+
+@pytest.mark.parametrize(
+    "tables", [["web.events_*", "web.events_20210101"], ["web.events_20210101", "web.events_*", "sales.orders"]]
+)
+async def test_get_table_schemas_of_a_family_and_the_member_shown_for_it_returns_its_columns_once(monkeypatch, tables):
+    harness = Harness()
+    # Room for the family and one more table: a second copy of the member would use it up
+    family_tokens = table_catalog.estimate_tokens(harness.table_info["web.events_20210101"]) + 40
+    orders_tokens = table_catalog.estimate_tokens(harness.table_info["sales.orders"])
+    monkeypatch.setattr(retriever, "TABLE_SCHEMAS_TOKEN_BUDGET", family_tokens + orders_tokens)
+    output = await harness.get_table_schemas(tables)
+    assert output.count("table_name: web.events_20210101\n") == 1
+    assert "# web.events_* is 3 tables with the columns of web.events_20210101 above" in output
+    assert "Left out" not in output
+    # Another member is not shown for the family, so it is returned for itself
+    output = await harness.get_table_schemas(["web.events_*", "web.events_20210102"])
+    assert output.count("table_name: web.events_20210102\n") == 1
 
 
 def test_family_members_are_all_named_up_to_five():
@@ -908,6 +1091,28 @@ async def test_search_tool_top_k_counts_collapsed_lines_and_reads_more_from_the_
         "1. web.events_* (score 1.000, best match events_20210101, events_20210102, events_20210103)",
         "2. web.clicks (score 0.667)",
     ]
+
+
+async def test_search_reads_past_a_large_family_to_fill_the_results():
+    shards = {f"web.events_2021{day:04d}": "website events" for day in range(1, 201)}
+    others = {"web.sessions": "website visitor sessions", "web.pages": "website pages"}
+    indexed = {**shards, **others}
+    harness = Harness(permitted=list(indexed), indexed=indexed, descriptions={})
+    output = await harness.tool.search_tables(queries=["website events"])
+    lines = search_sections(output)["website events"]
+    assert lines[0].startswith("1. web.events_* (score 1.000, best match ")
+    assert sorted(line.split(" ")[1] for line in lines[1:]) == ["web.pages", "web.sessions"]
+    # 30 tables are read, then 120, then all of them, with the query embedded once
+    assert [query.similarity_top_k for query in harness.store.queries] == [30, 120, 202]
+    assert len(harness.token_counter.embedding_token_counts) == 1
+
+
+async def test_search_stops_reading_when_the_index_has_no_more_tables():
+    shards = {f"web.events_2021{day:04d}": "website events" for day in range(1, 41)}
+    harness = Harness(permitted=list(shards) + ["web.pages"], indexed=shards, descriptions={})
+    output = await harness.tool.search_tables(queries=["website events"], top_k=2)
+    assert len(search_sections(output)["website events"]) == 1
+    assert [query.similarity_top_k for query in harness.store.queries] == [6, 24, 41]
 
 
 async def test_search_family_result_never_shows_a_member_that_is_not_permitted():
@@ -1064,7 +1269,20 @@ async def test_table_info_by_name_reads_every_page():
     docs += [{"name": name.upper(), "table_info": "other"} for name in names[:5]]
     fake = FakeSearchRedis(docs)
     assert await get_by_name(fake, names) == {name: f"info {name}" for name in names}
-    assert [(start, num) for _, _, start, num in fake.calls] == [(0, 20), (20, 20)]
+    # The matches have no order, so they are not paged through: all of them are read again at once
+    assert [(start, num) for _, _, start, num in fake.calls] == [(0, 20), (0, 25)]
+
+
+async def test_table_info_by_name_looks_many_names_up_in_several_searches(monkeypatch):
+    monkeypatch.setattr(vector_utils, "TABLE_INFO_NAMES_PER_SEARCH", 2)
+    names = [f"s.t{idx}" for idx in range(5)]
+    fake = FakeSearchRedis([{"name": name, "table_info": f"info {name}"} for name in names])
+    assert await get_by_name(fake, names) == {name: f"info {name}" for name in names}
+    assert [query_string.split(" ")[0] for _, query_string, _, _ in fake.calls] == [
+        "(@name:{s\\.t0|s\\.t1})",
+        "(@name:{s\\.t2|s\\.t3})",
+        "(@name:{s\\.t4})",
+    ]
 
 
 async def test_table_info_by_name_leaves_out_tables_that_were_not_asked_for():

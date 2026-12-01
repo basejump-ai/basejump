@@ -1,7 +1,7 @@
 import asyncio
 import copy
 import uuid
-from typing import Callable, NoReturn, Optional, Sequence
+from typing import Callable, Iterable, NoReturn, Optional, Sequence
 
 import redis
 from llama_index.core import VectorStoreIndex
@@ -52,9 +52,13 @@ DEFAULT_SEARCH_TOP_K = 10
 MAX_SEARCH_TOP_K = 30
 # Tables of one family are shown as one search result, so more tables than results are read from the index
 SEARCH_FETCH_MULTIPLE = 3
+# When the tables read are of too few families to fill the results, this many times more are read
+SEARCH_FETCH_GROWTH = 4
 # About 4 characters per token. Tables over this are left out of get_table_schemas for the AI to ask for again.
 TABLE_SCHEMAS_TOKEN_BUDGET = 30_000
 MAX_TABLE_SCHEMAS = 20
+# Tables of a family that do not all have the same columns are shown as this many sets of columns at most
+MAX_FAMILY_VARIANTS = 3
 NOT_FOUND_LABEL = "Not found (unknown or not permitted)"
 
 
@@ -180,8 +184,8 @@ schema_name to search only one schema. Then use {table_schemas_nm} to get the co
             name=table_schemas_nm,
             description=f"""This tool returns the columns of the tables you name. Use it once you know which \
 tables you want, for example from {list_tables_nm} or {search_tables_nm}. Pass up to {MAX_TABLE_SCHEMAS} full table \
-names (including the schema) in tables. A name ending in * from {list_tables_nm} returns the columns of one of \
-those tables, which the others share, and the names of all of them.""",
+names (including the schema) in tables. A name ending in * from {list_tables_nm} returns the columns those \
+tables have, shown once for the tables that share them, and says which tables have which columns.""",
         )
         self.retrieved_sql_tables = True
         await self.db.commit()  # NOTE: Closing transaction to avoid idle in transaction
@@ -284,19 +288,19 @@ those tables, which the others share, and the names of all of them.""",
         ]
         return MetadataFilters(filters=metadata_filters)
 
-    def setup_sql_retriever(self, top_k: int) -> SQLTableRetriever:
-        """Return the SQL engine"""
+    def setup_sql_retriever(self, top_k: int, permitted_names: Optional[Iterable[str]] = None) -> SQLTableRetriever:
+        """Return the SQL engine.
+
+        Only tables with exactly one of the permitted names are retrieved. They are the tables of the catalog unless
+        other names are passed, as by a caller whose filters are not built from the catalog.
+        """
         index_table_retriever = self.table_index.as_retriever(similarity_top_k=top_k, filters=self.filters)
-        # The permitted names are the ones the filters were built from
-        permitted_names = frozenset(
-            str(metadata_filter.value)
-            for metadata_filter in self.filters.filters
-            if isinstance(metadata_filter, MetadataFilter) and metadata_filter.key == "name"
-        )
+        if permitted_names is None:
+            permitted_names = [table.stored_name for table in self.catalog_tables]
         table_retriever = base.ObjectRetriever(
             retriever=index_table_retriever,
             object_node_mapping=SQLTableNodeMapping(),
-            node_postprocessors=[PermittedTablesPostprocessor(table_names=permitted_names)],
+            node_postprocessors=[PermittedTablesPostprocessor(table_names=frozenset(permitted_names))],
         )
         sql_retriever = SQLTableRetriever(
             table_retriever=table_retriever,
@@ -403,6 +407,20 @@ or check the underlying SQL database connection for misconfiguration."""
             # A table name the AI can't query is of no use to it, so halt and send the error to the user
             raise Exception(constants.UNRESOLVED_JINJA)
 
+    def queryable_tables(self) -> tuple[list[CatalogTable], Optional[str]]:
+        """The tables of the catalog the AI can query, and a note on the ones it can't when there are any.
+
+        A table whose schema name still has jinja in it can't be queried. The other tables are still listed and
+        searched, and the note has the AI tell the user what is wrong with the connection.
+        """
+        unresolved = [table.stored_name for table in self.catalog_tables if table.unresolved_jinja]
+        if not unresolved:
+            return self.catalog_tables, None
+        logger.warning("These table names still have jinja in them after rendering: %s", unresolved)
+        tables = [table for table in self.catalog_tables if not table.unresolved_jinja]
+        left_out = "1 table is" if len(unresolved) == 1 else f"{len(unresolved)} tables are"
+        return tables, f"{left_out} left out because it can't be queried. Tell the user: {constants.UNRESOLVED_JINJA}"
+
     @staticmethod
     def to_list(value: object) -> list[str]:
         """The list the AI passed, or a list of the single value it passed instead of one"""
@@ -424,18 +442,15 @@ or check the underlying SQL database connection for misconfiguration."""
         logger.debug(
             "Listing tables with these filters: %s", {"schema_name": schema_name, "name_contains": name_contains}
         )
-        self.check_resolved_jinja(
-            table_catalog.filter_tables(
-                tables=self.catalog_tables, schema_name=schema_name, name_contains=name_contains
-            )
-        )
-        return table_catalog.render_catalog(
-            tables=self.catalog_tables,
+        tables, unresolved_note = self.queryable_tables()
+        listed = table_catalog.render_catalog(
+            tables=tables,
             schema_name=schema_name,
             name_contains=name_contains,
             token_budget=table_catalog.CATALOG_TOKEN_BUDGET,
             search_tool=constants.get_search_tables_tool_nm(conn_id=self.conn_id),
         )
+        return f"{listed}\n\n{unresolved_note}" if unresolved_note else listed
 
     async def search_tables(
         self,
@@ -464,7 +479,10 @@ or check the underlying SQL database connection for misconfiguration."""
         if clamped_top_k != requested_top_k:
             notes.append(f"top_k must be from 1 to {MAX_SEARCH_TOP_K}, so {clamped_top_k} was used.")
         # The tables to search are narrowed down from the permitted tables, so they are never more than those
-        candidates = table_catalog.filter_tables(tables=self.catalog_tables, schema_name=schema_name)
+        queryable, unresolved_note = self.queryable_tables()
+        if unresolved_note:
+            notes.append(unresolved_note)
+        candidates = table_catalog.filter_tables(tables=queryable, schema_name=schema_name)
         not_found: list[str] = []
         table_names = self.to_list(tables)
         if table_names:
@@ -477,19 +495,43 @@ or check the underlying SQL database connection for misconfiguration."""
             notes.insert(0, f"There are no tables to search with those arguments. Use {list_tables_nm} to see them.")
             return "\n".join(notes)
         await self.check_index_update()
-        by_stored_name = {table.stored_name: table for table in candidates}
         filters = self.build_table_metadata_filters(
-            table_names=list(by_stored_name), db_uuid=self.vector_db_uuid, client_uuid=self.vector_client_uuid
+            table_names=[table.stored_name for table in candidates],
+            db_uuid=self.vector_db_uuid,
+            client_uuid=self.vector_client_uuid,
         )
-        fetch_k = min(clamped_top_k * SEARCH_FETCH_MULTIPLE, len(candidates))
-        retriever = self.table_index.as_retriever(similarity_top_k=fetch_k, filters=filters)
         try:
             # The relevance threshold of get_sql_tables is not used: the scores are returned for the AI to judge
-            results = await asyncio.gather(*[retriever.aretrieve(query) for query in cleaned_queries])
+            results = await asyncio.gather(
+                *[
+                    self.search_query(query=query, candidates=candidates, filters=filters, top_k=clamped_top_k)
+                    for query in cleaned_queries
+                ]
+            )
         except Exception as e:
             self.raise_index_error(e)
-        sections = []
-        for query, nodes in zip(cleaned_queries, results):
+        sections = [
+            self.format_search_results(query=query, search_results=search_results)
+            for query, search_results in zip(cleaned_queries, results)
+        ]
+        sections += notes
+        sections.append(
+            f"Use {constants.get_table_schemas_tool_nm(conn_id=self.conn_id)} to get the columns of the tables you "
+            "pick."
+        )
+        return "\n\n".join(sections)
+
+    async def search_query(
+        self, query: str, candidates: Sequence[CatalogTable], filters: MetadataFilters, top_k: int
+    ) -> list[table_catalog.SearchResult]:
+        """The best top_k results of one query, in which the tables of a family are one result"""
+        by_stored_name = {table.stored_name: table for table in candidates}
+        # Embedded once, as the retriever would, since the index may be read more than once
+        embedding = await self.table_index._embed_model.aget_agg_embedding_from_queries([query])
+        fetch_k = min(top_k * SEARCH_FETCH_MULTIPLE, len(candidates))
+        while True:
+            retriever = self.table_index.as_retriever(similarity_top_k=fetch_k, filters=filters)
+            nodes = await retriever.aretrieve(QueryBundle(query_str=query, embedding=embedding))
             hits = []
             for node in nodes:
                 table = by_stored_name.get(str(node.node.metadata.get("name")))
@@ -498,18 +540,14 @@ or check the underlying SQL database connection for misconfiguration."""
                     logger.warning("Dropping a search result that is not one of the tables searched")
                     continue
                 hits.append((table, node.score or 0.0))
-            self.check_resolved_jinja([table for table, _ in hits])
             # top_k counts the lines shown, in which the tables of a family are one line
             search_results = table_catalog.collapse_search_hits(
-                hits=hits, catalog_tables=self.catalog_tables, searched_tables=candidates, top_k=clamped_top_k
+                hits=hits, catalog_tables=self.catalog_tables, searched_tables=candidates, top_k=top_k
             )
-            sections.append(self.format_search_results(query=query, search_results=search_results))
-        sections += notes
-        sections.append(
-            f"Use {constants.get_table_schemas_tool_nm(conn_id=self.conn_id)} to get the columns of the tables you "
-            "pick."
-        )
-        return "\n\n".join(sections)
+            # The tables of a large family can be all that was read, leaving the other tables unread
+            if len(search_results) >= top_k or len(nodes) < fetch_k or fetch_k >= len(candidates):
+                return search_results
+            fetch_k = min(fetch_k * SEARCH_FETCH_GROWTH, len(candidates))
 
     @staticmethod
     def format_search_results(query: str, search_results: Sequence[table_catalog.SearchResult]) -> str:
@@ -546,48 +584,62 @@ or check the underlying SQL database connection for misconfiguration."""
             notes.append(
                 f"{NOT_FOUND_LABEL}: {', '.join(not_found)}. Use {list_tables_nm} to see the full table names."
             )
-        # Members of a family share a structure, so the first one stands for all of them
-        representatives = [item.members[0] if isinstance(item, TableFamily) else item for item in found]
-        self.check_resolved_jinja(representatives)
+        # Every member of a family is looked up: they are alike in name only, so their columns are compared
+        requested = list({table.stored_name: table for table in self.member_tables(found)}.values())
+        self.check_resolved_jinja(requested)
         table_info: dict[str, str] = {}
-        if representatives:
+        if requested:
             await self.check_index_update()
             try:
                 table_info = await get_table_info_by_name(
                     index_name=self.table_index_name,
-                    table_names=[table.stored_name for table in representatives],
+                    table_names=[table.stored_name for table in requested],
                     db_uuid=self.vector_db_uuid,
                     client_uuid=self.vector_client_uuid,
                     redis_client_async=self.service_context.redis_client_async,
                 )
             except Exception as e:
                 self.raise_index_error(e)
+        variants = {
+            item.name: self.family_variants(family=item, table_info=table_info)
+            for item in found
+            if isinstance(item, TableFamily)
+        }
+        # A table whose columns are shown for its family is not shown a second time for itself
+        shown_for_family = {table.stored_name for shown in variants.values() for table, _ in shown}
         rendered_tables: list[str] = []
         not_indexed = []
         left_out: list[str] = []
         unresolved = []
         tokens = 0
-        for item, table in zip(found, representatives):
-            if table.stored_name not in table_info:
-                not_indexed.append(item.name)
-                continue
-            # Resolve the jinja in the templated schema names of the table names, as get_sql_tables does
-            rendered_table, table_unresolved = TableManager.render_table_names(
-                table_info=table_info[table.stored_name], schemas=self.schemas
-            )
-            unresolved += table_unresolved
+        for item in found:
             if isinstance(item, TableFamily):
-                rendered_table = (
-                    f"{rendered_table.rstrip()}\n"
-                    f"# {item.name} is {len(item.members)} tables with the columns of {table.name} above "
-                    f"({table_catalog.format_family_members(item)})"
+                not_indexed += self.family_members_not_indexed(family=item, table_info=table_info)
+                shown = variants[item.name]
+            elif item.stored_name in shown_for_family:
+                continue
+            elif item.stored_name not in table_info:
+                not_indexed.append(item.name)
+                shown = []
+            else:
+                shown = [(item, "")]
+            if not shown:
+                continue
+            rendered = []
+            for table, note in shown:
+                # Resolve the jinja in the templated schema names of the table names, as get_sql_tables does
+                rendered_table, table_unresolved = TableManager.render_table_names(
+                    table_info=table_info[table.stored_name], schemas=self.schemas
                 )
+                unresolved += table_unresolved
+                rendered.append(f"{rendered_table.rstrip()}\n{note}" if note else rendered_table)
+            rendered_item = "\n\n".join(rendered)
             # Whole tables are returned in the order asked for until the budget is used up, and always the first
-            tokens += table_catalog.estimate_tokens(rendered_table)
+            tokens += table_catalog.estimate_tokens(rendered_item)
             if left_out or (rendered_tables and tokens > TABLE_SCHEMAS_TOKEN_BUDGET):
                 left_out.append(item.name)
                 continue
-            rendered_tables.append(rendered_table)
+            rendered_tables.append(rendered_item)
         if unresolved:
             logger.warning("These table names still have jinja in them after rendering: %s", unresolved)
             raise Exception(constants.UNRESOLVED_JINJA)
@@ -613,3 +665,41 @@ or check the underlying SQL database connection for misconfiguration."""
             use_docs=self.use_docs,
         )
         return "\n".join(notes + [formatted_prompt])
+
+    @staticmethod
+    def family_variants(family: TableFamily, table_info: dict[str, str]) -> list[tuple[CatalogTable, str]]:
+        """The members of a family whose columns stand for others, each with a note on which members they stand for.
+
+        Members are grouped by the columns stored for them. One member of each of the largest groups is returned,
+        and none when no member of the family is in the index.
+        """
+        groups, missing = table_catalog.group_members_by_columns(family=family, table_info=table_info)
+        if not groups:
+            return []
+        if len(groups) == 1 and not missing:
+            members = table_catalog.format_family_members(family)
+            note = f"# {family.name} is {len(family.members)} tables with the columns of {groups[0][0].name} above"
+            return [(groups[0][0], f"{note} ({members})")]
+        variants = []
+        for group in groups[:MAX_FAMILY_VARIANTS]:
+            members = table_catalog.format_member_names(group, family)
+            tables = "1 table has" if len(group) == 1 else f"{len(group)} tables have"
+            note = f"# {family.name} is {len(family.members)} tables. {tables} the columns of {group[0].name} above"
+            variants.append((group[0], f"{note} ({members})"))
+        other_ct = sum(len(group) for group in groups[MAX_FAMILY_VARIANTS:])
+        if other_ct:
+            table, note = variants[-1]
+            others = "1 other table has" if other_ct == 1 else f"{other_ct} other tables have"
+            note += f"\n# {others} other columns. Ask for the tables of {family.name} by name to get their columns."
+            variants[-1] = (table, note)
+        return variants
+
+    @staticmethod
+    def family_members_not_indexed(family: TableFamily, table_info: dict[str, str]) -> list[str]:
+        """What to call the members of a family that are not in the index: the family when it is all of them"""
+        missing = [member for member in family.members if member.stored_name not in table_info]
+        if len(missing) == len(family.members):
+            return [family.name]
+        if len(missing) > table_catalog.MAX_FAMILY_MEMBERS_NAMED:
+            return [f"{len(missing)} tables of {family.name}"]
+        return [member.name for member in missing]

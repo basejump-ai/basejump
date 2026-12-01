@@ -248,7 +248,8 @@ def production_tool(table_index: BaseIndex, database: Database, redis_client_asy
     tool.vector_uuid = VECTOR_UUID
     tool.table_index = table_index  # type: ignore[assignment]
     tool.filters = table_filters(database)
-    tool.sql_retriever = tool.setup_sql_retriever(top_k=tool.TABLES_TO_RETRIEVE)
+    # Every table of the database is permitted, so the names are passed instead of being in the filters
+    tool.sql_retriever = tool.setup_sql_retriever(top_k=tool.TABLES_TO_RETRIEVE, permitted_names=database.gold_names)
     return tool
 
 

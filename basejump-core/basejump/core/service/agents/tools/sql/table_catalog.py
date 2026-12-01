@@ -108,20 +108,39 @@ def filter_tables(
     return filtered
 
 
-def resolve_table_names(names: Sequence[str], tables: Sequence[CatalogTable]) -> tuple[list[CatalogItem], list[str]]:
-    """Match names given by the AI to the tables of the catalog, ignoring case.
+def _match_name(name: str, *namings: Sequence[tuple[str, CatalogItem]]) -> Optional[CatalogItem]:
+    """The item with exactly this name or, when there is none, the only item with this name in another case.
 
-    A name ending in the wildcard is matched to the family of that name. Returns the matches in the order asked
-    for, without duplicates, and the names that match nothing. Only tables of the catalog can be matched, so a
-    table the connection is not permitted to use is not found.
+    Each naming is the items under one kind of name. An earlier naming wins over a later one that matches as well.
     """
-    by_name: dict[str, CatalogTable] = {}
-    for table in tables:
-        by_name.setdefault(table.stored_name.lower(), table)
-    for table in tables:
-        # The rendered name is the one the AI is shown, so it wins over a stored name that reads the same
-        by_name[table.name.lower()] = table
-    families = {item.name.lower(): item for item in group_tables(tables) if isinstance(item, TableFamily)}
+    for named in namings:
+        for item_name, item in named:
+            if item_name == name:
+                return item
+    lowered = name.lower()
+    for named in namings:
+        any_case = {id(item): item for item_name, item in named if item_name.lower() == lowered}
+        if any_case:
+            # A name that reads as several items is not guessed at
+            return next(iter(any_case.values())) if len(any_case) == 1 else None
+    return None
+
+
+def resolve_table_names(names: Sequence[str], tables: Sequence[CatalogTable]) -> tuple[list[CatalogItem], list[str]]:
+    """Match names given by the AI to the tables of the catalog.
+
+    A name is matched exactly and, when nothing has exactly that name, in any letter case. A name that reads as
+    several tables that differ only in case matches none of them. A name ending in the wildcard is matched to the
+    family of that name. Returns the matches in the order asked for, without duplicates, and the names that match
+    nothing. Only tables of the catalog can be matched, so a table the connection is not permitted to use is not
+    found.
+    """
+    # The rendered name is the one the AI is shown, so it wins over a stored name that reads the same
+    rendered: list[tuple[str, CatalogItem]] = [(table.name, table) for table in tables]
+    stored: list[tuple[str, CatalogItem]] = [(table.stored_name, table) for table in tables]
+    families: list[tuple[str, CatalogItem]] = [
+        (item.name, item) for item in group_tables(tables) if isinstance(item, TableFamily)
+    ]
     found: list[CatalogItem] = []
     not_found: list[str] = []
     seen: set[str] = set()
@@ -131,9 +150,9 @@ def resolve_table_names(names: Sequence[str], tables: Sequence[CatalogTable]) ->
             continue
         match: Optional[CatalogItem]
         if cleaned.endswith(FAMILY_WILDCARD):
-            match = families.get(cleaned.lower())
+            match = _match_name(cleaned, families)
         else:
-            match = by_name.get(cleaned.lower())
+            match = _match_name(cleaned, rendered, stored)
         if match is None:
             if cleaned not in not_found:
                 not_found.append(cleaned)
@@ -143,12 +162,46 @@ def resolve_table_names(names: Sequence[str], tables: Sequence[CatalogTable]) ->
     return found, not_found
 
 
-def format_family_members(family: TableFamily) -> str:
-    """The short names of the members of a small family, or the first and last of a large one"""
-    short_names = [member.short_name for member in family.members]
+def columns_of(table_info: str) -> str:
+    """The part of a stored table info that lists the columns, which tables of one structure have in common"""
+    return table_info.partition("\ncolumns:")[2] or table_info
+
+
+def group_members_by_columns(
+    family: TableFamily, table_info: dict[str, str]
+) -> tuple[list[tuple[CatalogTable, ...]], list[CatalogTable]]:
+    """The members of a family grouped by their stored columns, and the members that have no table info stored.
+
+    The largest group is first, and groups of one size and the members of a group are in the order of the family.
+    """
+    groups: dict[str, list[CatalogTable]] = {}
+    missing = []
+    for member in family.members:
+        if member.stored_name not in table_info:
+            missing.append(member)
+            continue
+        groups.setdefault(columns_of(table_info[member.stored_name]), []).append(member)
+    # The sort keeps the order of the family among groups of one size
+    return sorted((tuple(group) for group in groups.values()), key=len, reverse=True), missing
+
+
+def format_member_names(members: Sequence[CatalogTable], family: TableFamily) -> str:
+    """The short names of some members of a family: all of a few, the first and last of a run, or the first few"""
+    short_names = [member.short_name for member in members]
     if len(short_names) <= MAX_FAMILY_MEMBERS_NAMED:
         return ", ".join(short_names)
-    return f"{short_names[0]} ... {short_names[-1]}"
+    position_of = {member.name: position for position, member in enumerate(family.members)}
+    positions = [position_of[member.name] for member in members]
+    if positions[-1] - positions[0] == len(positions) - 1:
+        # Consecutive members of the family, so the first and last name say which they are
+        return f"{short_names[0]} ... {short_names[-1]}"
+    named = ", ".join(short_names[:MAX_FAMILY_MEMBERS_NAMED])
+    return f"{named} and {len(short_names) - MAX_FAMILY_MEMBERS_NAMED} more"
+
+
+def format_family_members(family: TableFamily) -> str:
+    """The short names of the members of a small family, or the first and last of a large one"""
+    return format_member_names(family.members, family)
 
 
 def collapse_search_hits(
