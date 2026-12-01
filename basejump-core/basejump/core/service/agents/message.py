@@ -221,7 +221,11 @@ class ChatMessageHandler(MessageHandler):
             raise Exception("Reached max iterations.")
         content = self.message.content if self.message.content != "None" else errors.PROMPTING_AI_ERROR
         parsed_content = agent_utils.parse_message(text=content)
-        content = "\n\n".join(parsed_content)
+        # The parser drops lines that read as the AI's thoughts, such as ones naming a tool. When that is every line
+        # of a message the user is shown, the message is sent as it is instead of blank.
+        shown_to_user = self.message.msg_type in (enums.MessageType.RESPONSE, enums.MessageType.ERROR)
+        if parsed_content or not shown_to_user:
+            content = "\n\n".join(parsed_content)
         api_message = sch.APIMessage(
             # vars from ChatMessage
             role=self.message.role,
