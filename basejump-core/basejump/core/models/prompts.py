@@ -8,12 +8,67 @@ logger = set_logging(handler_option="stream", name=__name__)
 
 
 def retrieved_sql_tables_prompt(
-    inquiry: str, schema: str, db_type: str, run_sql_query_tool: str, docs_tool: str, use_docs: bool = False
+    inquiry: str,
+    schema: str,
+    db_type: str,
+    run_sql_query_tool: str,
+    docs_tool: str,
+    use_docs: bool = False,
+    more_tables_hint: str = "",
 ):
-    db_metadata_prompt = (
+    intro = (
         "Here are the SQL tables relevant to your following inquiry (in order of relevance): {inquiry}\n"
         "When creating a SQL query, only use the tables listed below:\n"
-        "{schema}\n\n"
+    )
+    return _sql_tables_prompt(
+        intro=intro,
+        inquiry=inquiry,
+        schema=schema,
+        db_type=db_type,
+        run_sql_query_tool=run_sql_query_tool,
+        docs_tool=docs_tool,
+        use_docs=use_docs,
+        more_tables_hint=more_tables_hint,
+    )
+
+
+def requested_sql_tables_prompt(
+    schema: str,
+    db_type: str,
+    run_sql_query_tool: str,
+    docs_tool: str,
+    use_docs: bool = False,
+    more_tables_hint: str = "",
+):
+    """The prompt for tables the AI asked for by name, with the same rules as for tables found by a search"""
+    intro = (
+        "Here are the SQL tables you asked for.\n"
+        "When creating a SQL query, only use tables whose columns you have been shown, such as the ones below:\n"
+    )
+    return _sql_tables_prompt(
+        intro=intro,
+        inquiry="",
+        schema=schema,
+        db_type=db_type,
+        run_sql_query_tool=run_sql_query_tool,
+        docs_tool=docs_tool,
+        use_docs=use_docs,
+        more_tables_hint=more_tables_hint,
+    )
+
+
+def _sql_tables_prompt(
+    intro: str,
+    inquiry: str,
+    schema: str,
+    db_type: str,
+    run_sql_query_tool: str,
+    docs_tool: str,
+    use_docs: bool,
+    more_tables_hint: str,
+):
+    db_metadata_prompt = (
+        intro + "{schema}\n\n"
         "Follow these rules when creating SQL queries:\n"
         "- Given an input question, first create a syntactically correct {db_type} "
         "query to run, then look at the results of the query and return the answer. \n"
@@ -43,12 +98,15 @@ def retrieved_sql_tables_prompt(
     if use_docs:
         db_metadata_prompt += """\n- Option 3: Search documentation for clarification of the user's question using \
 the following tool: {docs_tool}"""
+    if more_tables_hint:
+        db_metadata_prompt += "\n{more_tables_hint}"
     return db_metadata_prompt.format(
         inquiry=inquiry,
         schema=schema,
         db_type=db_type,
         run_sql_query_tool=run_sql_query_tool,
         docs_tool=docs_tool,
+        more_tables_hint=more_tables_hint,
     )
 
 
