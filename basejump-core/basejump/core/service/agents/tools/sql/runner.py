@@ -4,7 +4,7 @@ from typing import Optional
 from llama_index.core.llms.function_calling import FunctionCallingLLM
 from llama_index.core.tools import FunctionTool
 from llama_index.core.tools.function_tool import create_tool_metadata
-from sql_guardrails import QuerySimilarity, SQLGuardrailsError, compare_queries
+from sql_ground import QuerySimilarity, SQLGuardrailsError, compare_queries
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from basejump.core.common.config.logconfig import set_logging

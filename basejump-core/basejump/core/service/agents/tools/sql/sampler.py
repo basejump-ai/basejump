@@ -1,8 +1,8 @@
 from typing import Optional
 
 import pandas as pd
-from sql_guardrails import AnalysisError, QueryLineage, SourceColumn, analyze_lineage
-from sql_guardrails.lineage import Usage
+from sql_ground import AnalysisError, QueryLineage, SourceColumn, analyze_lineage
+from sql_ground.lineage import Usage
 from sqlglot import parse_one
 
 from basejump.core.common.config.logconfig import set_logging

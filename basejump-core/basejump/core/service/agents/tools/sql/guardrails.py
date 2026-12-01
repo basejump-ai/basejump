@@ -1,4 +1,4 @@
-"""Check the SQL the LLM writes with sql-guardrails, against the tables and columns Basejump has indexed.
+"""Check the SQL the LLM writes with sql-ground, against the tables and columns Basejump has indexed.
 
 Basejump supplies what the library cannot know: the schema of the connection (from the index, with jinja schema
 names rendered and ignored tables and columns left out) and the values of the columns that WHERE clause literals
@@ -12,7 +12,7 @@ fetched asynchronously, and a second validation reads them from that cache.
 from collections.abc import Awaitable, Callable
 from typing import Optional
 
-from sql_guardrails import (
+from sql_ground import (
     CheckResult,
     Column,
     Predicate,
@@ -23,7 +23,7 @@ from sql_guardrails import (
     fuzzy_pattern,
     validate_sql,
 )
-from sql_guardrails.quoting import exact_spelling
+from sql_ground.quoting import exact_spelling
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlglot import exp
 
@@ -69,7 +69,7 @@ async def build_schema(db: AsyncSession, conn_id: int, schemas: list[sch.DBSchem
                 name=row.column_name,
                 type=row.column_type,
                 values=tuple(row.distinct_values) if row.distinct_values else None,
-                # Otherwise sql-guardrails infers it from the spelling where the dialect makes that safe
+                # Otherwise sql-ground infers it from the spelling where the dialect makes that safe
                 case_sensitive=True if row.quoted else None,
             )
         )

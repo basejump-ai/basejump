@@ -9,7 +9,7 @@ from typing import Optional
 from unittest import mock
 
 import pytest
-from sql_guardrails import Schema
+from sql_ground import Schema
 
 from basejump.core.models import enums, errors
 from basejump.core.models import schemas as sch
@@ -86,7 +86,7 @@ def test_schema_columns():
     assert customers.column("ssn") is None
     code, name, region, state = (customers.column(name) for name in ["CustomerCode", "name", "REGION", "state"])
     assert code is not None and code.case_sensitive is True
-    # Not marked quoted: sql-guardrails infers it from the spelling where the dialect makes that safe
+    # Not marked quoted: sql-ground infers it from the spelling where the dialect makes that safe
     assert name is not None and name.case_sensitive is None
     assert region is not None and region.case_sensitive is None
     assert state is not None and state.values == ("CA", "NY") and state.type == "VARCHAR(50)"
