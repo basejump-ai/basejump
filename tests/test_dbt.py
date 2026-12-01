@@ -1164,6 +1164,34 @@ def test_crud_stores_and_rebuilds_the_project(tuva, shop):
     assert other_database.project_name == "shop"
 
 
+def test_has_dbt_code_needs_a_relation_with_code(tuva):
+    without_code = tuva.model_copy(deep=True)
+    for relation in without_code.relations:
+        relation.raw_code = None
+        relation.compiled_code = "  \n" if relation.compiled_code else None
+    only_raw_code = without_code.model_copy(deep=True)
+    only_raw_code.relations[0].raw_code = "select 1"
+
+    async def run():
+        engine, session_maker = await sqlite_session()
+        async with session_maker() as db:
+            no_project = await crud_dbt.has_dbt_code(db=db, db_id=7)
+            await crud_dbt.save_dbt_project(db=db, client_id=1, db_id=7, project=without_code)
+            # The database is dbt-sourced, but its project has only blank code
+            sourced = await crud_dbt.is_dbt_sourced(db=db, db_id=7)
+            blank = await crud_dbt.has_dbt_code(db=db, db_id=7)
+            await crud_dbt.save_dbt_project(db=db, client_id=1, db_id=8, project=only_raw_code)
+            raw = await crud_dbt.has_dbt_code(db=db, db_id=8)
+            # The code of another database's project doesn't count
+            still_blank = await crud_dbt.has_dbt_code(db=db, db_id=7)
+            await crud_dbt.save_dbt_project(db=db, client_id=1, db_id=7, project=tuva)
+            full = await crud_dbt.has_dbt_code(db=db, db_id=7)
+        await engine.dispose()
+        return no_project, sourced, blank, raw, still_blank, full
+
+    assert asyncio.run(run()) == (False, True, False, True, False, True)
+
+
 def test_upload_table_names_stores_distinct_values_and_primary_keys():
     db = mock.MagicMock()
     db.commit = mock.AsyncMock()
@@ -1663,10 +1691,10 @@ def test_tool_replies_to_the_llm_when_reading_the_code_fails(tuva):
     assert calls == {"by_name": 1, "commits": 0, "rollbacks": 1, "jinja_renders": 0}
 
 
-# The tool is offered only for dbt-sourced databases
+# The tool is offered only for databases whose dbt project has code stored
 
 
-def setup_tools(dbt_sourced_db_ids: set[int], failing_db_ids: frozenset[int] = frozenset(), db=None) -> list[str]:
+def setup_tools(dbt_code_db_ids: set[int], failing_db_ids: frozenset[int] = frozenset(), db=None) -> list[str]:
     """The names of the tools a data chat is set up with. The dbt lookup raises for the failing databases."""
     agent = data_chat.DataChatAgent.__new__(data_chat.DataChatAgent)
     agent.db = db or mock.MagicMock()
@@ -1694,10 +1722,10 @@ def setup_tools(dbt_sourced_db_ids: set[int], failing_db_ids: frozenset[int] = f
         async def get_tools(self):
             return [SimpleNamespace(metadata=SimpleNamespace(name=self.name))]
 
-    async def is_dbt_sourced(db, db_id):
+    async def has_dbt_code(db, db_id):
         if db_id in failing_db_ids:
-            raise RuntimeError("relation dbt_project does not exist")
-        return db_id in dbt_sourced_db_ids
+            raise RuntimeError("relation dbt_relation does not exist")
+        return db_id in dbt_code_db_ids
 
     with (
         mock.patch.object(data_chat.ChatAgentSetup, "get_connections", mock.AsyncMock(return_value=connections)),
@@ -1706,20 +1734,20 @@ def setup_tools(dbt_sourced_db_ids: set[int], failing_db_ids: frozenset[int] = f
             data_chat, "SQLTool", lambda sql_tool_context, **kwargs: FakeTool(f"sql_{sql_tool_context.conn_id}")
         ),
         mock.patch.object(data_chat, "VisTool", lambda **kwargs: FakeTool("plot")),
-        mock.patch.object(data_chat.crud_dbt, "is_dbt_sourced", is_dbt_sourced),
+        mock.patch.object(data_chat.crud_dbt, "has_dbt_code", has_dbt_code),
     ):
         tools = asyncio.run(agent.setup_tools())
     return [tool.metadata.name for tool in tools]
 
 
-def test_the_dbt_code_tool_is_offered_only_for_dbt_sourced_databases():
-    assert setup_tools(dbt_sourced_db_ids=set()) == ["sql_3", "sql_4", "plot"]
-    assert setup_tools(dbt_sourced_db_ids={8}) == ["sql_3", "sql_4", "get_dbt_code_4", "plot"]
+def test_the_dbt_code_tool_is_offered_only_for_databases_with_dbt_code():
+    assert setup_tools(dbt_code_db_ids=set()) == ["sql_3", "sql_4", "plot"]
+    assert setup_tools(dbt_code_db_ids={8}) == ["sql_3", "sql_4", "get_dbt_code_4", "plot"]
 
 
 def test_chat_is_set_up_without_the_dbt_code_tool_when_its_lookup_fails():
     db = mock.MagicMock()
-    assert setup_tools(dbt_sourced_db_ids={7, 8}, failing_db_ids=frozenset({7, 8}), db=db) == [
+    assert setup_tools(dbt_code_db_ids={7, 8}, failing_db_ids=frozenset({7, 8}), db=db) == [
         "sql_3",
         "sql_4",
         "plot",
@@ -1728,7 +1756,7 @@ def test_chat_is_set_up_without_the_dbt_code_tool_when_its_lookup_fails():
     assert db.rollback.await_count == 2
     # A lookup that fails for one database doesn't take the tool from another
     db = mock.MagicMock()
-    assert setup_tools(dbt_sourced_db_ids={7, 8}, failing_db_ids=frozenset({7}), db=db) == [
+    assert setup_tools(dbt_code_db_ids={7, 8}, failing_db_ids=frozenset({7}), db=db) == [
         "sql_3",
         "sql_4",
         "get_dbt_code_4",
@@ -1736,7 +1764,7 @@ def test_chat_is_set_up_without_the_dbt_code_tool_when_its_lookup_fails():
     ]
     assert db.rollback.await_count == 1
     db = mock.MagicMock()
-    setup_tools(dbt_sourced_db_ids={8}, db=db)
+    setup_tools(dbt_code_db_ids={8}, db=db)
     db.rollback.assert_not_awaited()
 
 
