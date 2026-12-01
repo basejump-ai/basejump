@@ -3,7 +3,6 @@ SQL_TABLES_TOOL_NM_PREFIX = "get_sql_tables"
 VIS_TOOL_NM = "plot_tool"
 DOCS_TOOL_NM = "docs_tool"
 DBT_CODE_TOOL_NM_PREFIX = "get_dbt_code"
-SQL_SUB_QUESTIONS = "simplify_user_prompt"
 SQL_OPTION_1 = "Provide an answer to the user's original prompt using the results provided above from the SQL query"
 SQL_OPTION_2_SUFFIX = "to ask a follow-up question to get other available relevant table information"
 SQL_OPTION_3_SUFFIX = "to run another query in order to finish answering the user's question"
@@ -49,10 +48,6 @@ Ask your admin to update your database connections to include jinja values for a
 
 def get_sql_tables_tool_nm(conn_id: int) -> str:
     return f"{SQL_TABLES_TOOL_NM_PREFIX}_{conn_id}"
-
-
-def get_sub_questions_tool_nm(conn_id: int) -> str:
-    return f"{SQL_SUB_QUESTIONS}_{conn_id}"
 
 
 def get_sql_execution_tool_nm(conn_id: int) -> str:

@@ -318,19 +318,6 @@ def test_metric_formatting_in_a_worker_thread_is_recorded(conversation, other_co
     assert_nothing_global(other_conversation)
 
 
-def test_sub_question_decision_is_recorded(conversation, other_conversation, mock_models):
-    """use_sub_questions makes a chat call and a formatting call with its own LLM: both are recorded once."""
-    mock_models["tool_kwargs"] = {"true_false_bool": False}
-    tool = TableRetrieverTool.__new__(TableRetrieverTool)
-    tool.service_context = service_context()
-    tool.prompt_metadata = prompt_metadata(conversation)
-
-    assert asyncio.run(tool.use_sub_questions(prompt="Orders last month")) == []
-    assert counts(conversation.token_counter) == (2, 0)
-    assert len({event.event_id for event in conversation.token_counter.llm_token_counts}) == 2
-    assert_nothing_global(other_conversation)
-
-
 # ---------------------------------------------------------------------------------------------------------------
 # Embedding calls
 # ---------------------------------------------------------------------------------------------------------------
@@ -477,9 +464,15 @@ def test_parallel_tools_in_one_conversation_are_all_recorded(conversation, mock_
     callback_manager = conversation.callback_manager
 
     async def run_all():
-        tool = TableRetrieverTool.__new__(TableRetrieverTool)
-        tool.service_context = service_context()
-        tool.prompt_metadata = prompt_metadata(conversation)
+        formatters = [
+            JSONResponseFormatter(
+                response="No",
+                pydantic_format=fmt.TrueFalseBool,
+                small_model_info=model_info(),
+                callback_manager=callback_manager,
+            )
+            for _ in range(5)
+        ]
         vis = VisTool(
             db=None,
             llm=FakeToolLLM(callback_manager=callback_manager),
@@ -489,10 +482,10 @@ def test_parallel_tools_in_one_conversation_are_all_recorded(conversation, mock_
             parent_msg_uuid=uuid.uuid4(),
             result_store=None,
         )
-        await asyncio.gather(*[tool.use_sub_questions(prompt="q") for _ in range(5)], vis.select_date_cols(["a"]))
+        await asyncio.gather(*[formatter.format() for formatter in formatters], vis.select_date_cols(["a"]))
 
     asyncio.run(run_all())
-    assert counts(conversation.token_counter) == (5 * 2, 7 + 1)
+    assert counts(conversation.token_counter) == (5, 7 + 1)
 
 
 # ---------------------------------------------------------------------------------------------------------------

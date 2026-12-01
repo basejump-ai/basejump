@@ -22,14 +22,6 @@ the SQL query to fail when executed."""
     )
 
 
-class SubPrompts(BaseModel):
-    """Data model to extract sub prompts"""
-
-    sub_prompts: list = Field(
-        description="A list of sub prompts where each item is extract for a number in a numbered list"
-    )
-
-
 class DescriptionFormat(BaseModel):
     """Data model to create title and descriptions for sql query results"""
 
