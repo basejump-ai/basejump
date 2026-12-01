@@ -11,7 +11,7 @@ from typing import Optional
 from unittest import mock
 
 import pytest
-from sql_guardrails import Column, Schema, Table
+from sql_ground import Column, Schema, Table
 from sqlalchemy.engine.result import result_tuple
 
 from basejump.core.database.result import utils as result_utils
