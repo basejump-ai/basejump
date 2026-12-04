@@ -47,6 +47,8 @@ dependencies = [
     # Utilities
     # Imported directly; they used to be installed only as dependencies of sqlmesh
     "Jinja2>=3.1.0",
+    # The dbt code search matches the LLM's patterns with its timeout, which also stops catastrophic backtracking
+    "regex>=2021.8.3",
     "ruamel.yaml>=0.18.0",
     "aiohttp>=3.11.0",
     "cachetools>=5.5.0",

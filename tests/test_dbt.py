@@ -1466,7 +1466,7 @@ def test_tool_metadata():
     tool = DbtCodeTool(
         db=mock.Mock(), sql_tool_context=tool_context(), prompt_metadata=mock.Mock(), chat_metadata=mock.Mock()
     )
-    (function_tool,) = asyncio.run(tool.get_tools())
+    function_tool, _ = asyncio.run(tool.get_tools())
     assert function_tool.metadata.name == constants.get_dbt_code_tool_nm(conn_id=3) == "get_dbt_code_3"
     description = function_tool.metadata.description
     assert "how a column is derived" in description and "Don't use it to find tables" in description
@@ -1481,10 +1481,12 @@ def test_tool_metadata():
         prompt_metadata=mock.Mock(),
         chat_metadata=mock.Mock(),
     )
-    (function_tool,) = asyncio.run(tool.get_tools())
+    function_tool, _ = asyncio.run(tool.get_tools())
     assert function_tool.metadata.name == "get_dbt_code_4"
+    # The text names the tools of its own connection
     assert function_tool.metadata.description == (
-        description + " Here is a description of the SQL database connection: Claims warehouse"
+        description.replace("search_dbt_code_3", "search_dbt_code_4")
+        + " Here is a description of the SQL database connection: Claims warehouse"
     )
 
 
@@ -1496,7 +1498,7 @@ def test_tool_description_leaves_room_for_the_connection_description():
             prompt_metadata=mock.Mock(),
             chat_metadata=mock.Mock(),
         )
-        (function_tool,) = asyncio.run(tool.get_tools())
+        function_tool, _ = asyncio.run(tool.get_tools())
         # Raises when the description is over the limit of the OpenAI models
         function_tool.metadata.to_openai_tool()
         return function_tool.metadata.description
@@ -1765,7 +1767,7 @@ def setup_tools(dbt_code_db_ids: set[int], failing_db_ids: frozenset[int] = froz
 
 def test_the_dbt_code_tool_is_offered_only_for_databases_with_dbt_code():
     assert setup_tools(dbt_code_db_ids=set()) == ["sql_3", "sql_4", "plot"]
-    assert setup_tools(dbt_code_db_ids={8}) == ["sql_3", "sql_4", "get_dbt_code_4", "plot"]
+    assert setup_tools(dbt_code_db_ids={8}) == ["sql_3", "sql_4", "get_dbt_code_4", "search_dbt_code_4", "plot"]
 
 
 def test_chat_is_set_up_without_the_dbt_code_tool_when_its_lookup_fails():
@@ -1783,6 +1785,7 @@ def test_chat_is_set_up_without_the_dbt_code_tool_when_its_lookup_fails():
         "sql_3",
         "sql_4",
         "get_dbt_code_4",
+        "search_dbt_code_4",
         "plot",
     ]
     assert db.rollback.await_count == 1
