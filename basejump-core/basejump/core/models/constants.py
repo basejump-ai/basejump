@@ -107,3 +107,6 @@ ATHENA_STAGING_DIR_NAME = "s3_staging_dir"
 MAX_FILE_SIZE = 100
 AWS_ROLE_ARN_NAME = "aws_role_arn"
 SQL_QUERY_EXAMPLE_CT = 3
+# How long the context added to a question may take to look up, in seconds, and its size in characters
+PROMPT_CONTEXT_TIMEOUT = 3
+PROMPT_CONTEXT_MAX_CHARS = 8000

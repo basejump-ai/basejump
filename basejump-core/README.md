@@ -73,6 +73,21 @@ over the limit is therefore not indexed into vector memory until chunking or tru
 with the message's uuid, the answer is still returned, and the message stays in the chat history in the database,
 from which the next turn still gets the latest prompt and answer.
 
+### How the agent runs SQL
+The agent's `run_sql` tool runs a query on the first call once it passes the checks: a single read-only statement,
+tables and columns that exist (sql-ground, which also quotes names the database only finds spelled exactly) and
+WHERE clause values the column holds. A failed check returns its feedback to the agent instead of running the query.
+The chat stops when the agent sends the same query a fifth time in a row, so a query runs at most four times in a row.
+
+### Verified SQL queries
+SQL queries that users marked as correct are stored with their prompts in the semantic cache of the client and
+database (`basejump.core.service.agents.context.utils.upload_sql_query_example`). Before each question reaches the LLM, the data agent searches the cache of every database it can query for
+up to 3 similar earlier prompts and adds their verified SQL queries after the question, marked as context the user
+did not write. Only the LLM gets them: the stored message, chat history and everything else keep the user's own
+words. The lookup is given 3 seconds and a failure leaves the examples out, so it never holds up or fails a chat.
+`DataChatAgent(use_sql_examples=False)` turns it off. With `use_semantic_cache=True`, a near-identical earlier prompt
+returns its stored answer instead of prompting the LLM.
+
 ### Try Basejump Cloud
 If you want to see the basejump open source project in action, you can check out https://basejump.ai/ to see how we implemented it.
 Docs on using the web interface can be found here: https://docs.basejump.ai/

@@ -15,7 +15,7 @@ from basejump.core.models import enums, errors
 from basejump.core.models import schemas as sch
 from basejump.core.service.agents.tools.sql import guardrails as guardrails_module
 from basejump.core.service.agents.tools.sql.guardrails import SQLGuardrails, build_schema
-from basejump.core.service.agents.tools.sql.runner import SQLRunnerTool
+from basejump.core.service.agents.tools.sql.runner import STUCK_IN_LOOP_MAX_CT, SQLRunnerTool
 
 JINJA_SCHEMAS = [sch.DBSchema(schema_nm="sales{{region}}", jinja_values={"region": "_nw"})]
 
@@ -226,7 +226,6 @@ def sql_tool() -> SQLRunnerTool:
     tool.sqlglot_dialect = "postgres"
     tool.schemas = JINJA_SCHEMAS
     tool.guardrails = guard()
-    tool.sql_query_created = True
     tool.prior_sql_query = None
     tool.stuck_in_loop_ct = 0
     tool.col_check_ct = 0
@@ -281,17 +280,13 @@ def test_sql_tool_returns_filter_value_problems_to_the_llm():
     assert [call[0] for call in calls] == ["verify_filter_values"]
 
 
-def test_sql_tool_plans_before_checking_filter_values():
-    tool = sql_tool()
-    tool.sql_query_created = False
-
-    async def create_sql_query(initial_sql_query):
-        return f"plan for {initial_sql_query}"
-
-    tool.create_sql_query = create_sql_query  # type: ignore[method-assign]
-    msg, calls = run_tool(tool, "SELECT name FROM sales_nw.customers")
-    assert msg == "plan for SELECT name FROM sales_nw.customers"
-    assert calls == []
+def test_sql_tool_runs_a_new_query_on_the_first_call():
+    msg, calls = run_tool(sql_tool(), "SELECT name FROM sales_nw.customers")
+    assert msg == "ran"
+    assert calls == [
+        ("verify_filter_values", "SELECT name FROM sales_nw.customers"),
+        ("run", "SELECT name FROM sales_nw.customers"),
+    ]
 
 
 @pytest.mark.parametrize("select_sample_values", [True, False])
@@ -347,17 +342,45 @@ def test_semantic_cache_response_differing_only_in_its_where_clause_stays_verifi
 # Query similarity
 
 
-def test_a_repeated_query_is_not_planned_again():
+# The repeated-query guard
+
+
+def test_the_same_query_runs_at_most_four_times_in_a_row():
+    tool = sql_tool()
+    sql_query = "SELECT name FROM sales_nw.customers"
+    for _ in range(1 + STUCK_IN_LOOP_MAX_CT):
+        assert run_tool(tool, sql_query)[0] == "ran"
+    with pytest.raises(Exception, match="Reached max iterations."):
+        run_tool(tool, sql_query)
+
+
+def test_a_different_query_starts_the_count_again():
+    tool = sql_tool()
+    for _ in range(STUCK_IN_LOOP_MAX_CT):
+        run_tool(tool, "SELECT name FROM sales_nw.customers")
+    for _ in range(1 + STUCK_IN_LOOP_MAX_CT):
+        assert run_tool(tool, "SELECT state FROM sales_nw.customers")[0] == "ran"
+    with pytest.raises(Exception, match="Reached max iterations."):
+        run_tool(tool, "SELECT state FROM sales_nw.customers")
+
+
+def test_queries_rejected_by_the_table_and_column_checks_are_not_counted():
+    tool = sql_tool()
+    sql_query = "SELECT * FROM sales_nw.customers"
+    for _ in range(2 * (1 + STUCK_IN_LOOP_MAX_CT)):
+        assert run_tool(tool, sql_query)[0].startswith("The SQL query has 1 problem")
+    assert tool.stuck_in_loop_ct == 0
+
+
+def test_an_equivalent_query_is_not_a_new_prior_query():
     tool = SQLRunnerTool.__new__(SQLRunnerTool)
     tool.sqlglot_dialect = "postgres"
     tool.stuck_in_loop_ct = 0
     tool.prior_sql_query = "SELECT c.name, c.state FROM sales_nw.customers c"
-    tool.sql_query_created = True
     # The same query with another alias and column order
     asyncio.run(tool._check_prior_sql("SELECT x.state, x.name FROM sales_nw.customers x"))
-    assert tool.sql_query_created is True
+    assert tool.prior_sql_query == "SELECT c.name, c.state FROM sales_nw.customers c"
     asyncio.run(tool._check_prior_sql("SELECT id FROM sales_nw.orders"))
-    assert tool.sql_query_created is False
     assert tool.prior_sql_query == "SELECT id FROM sales_nw.orders"
 
 
