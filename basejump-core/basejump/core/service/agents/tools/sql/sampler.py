@@ -37,13 +37,6 @@ class SQLSampler:
             logger.warning("Could not find the columns of the SQL query for sample values: %s", e.reason)
             return None
 
-    def get_query_columns(self, sql_query: str) -> list[sch.DBColumn]:
-        """Every table column the query reads"""
-        lineage = self._get_lineage(sql_query)
-        if lineage is None:
-            return []
-        return [to_db_column(column) for column in lineage.source_columns()]
-
     def get_where_clause_columns(self, sql_query: str) -> list[sch.DBColumn]:
         """The table columns the WHERE clauses of the query read"""
         lineage = self._get_lineage(sql_query)
@@ -55,16 +48,6 @@ class SQLSampler:
                 for source in reference.sources:
                     sources.setdefault(source.qualified_name.casefold(), source)
         return [to_db_column(column) for column in sources.values()]
-
-    async def get_select_sample_values(self, sql_query: str) -> tuple[Optional[list[str]], Optional[str]]:
-        """Get sample values for the LLM"""
-        logger.info("Here is the SQL query to parse: %s", sql_query)
-        columns_base = self.get_query_columns(sql_query)
-        if not columns_base:
-            return None, None
-        columns = [db_utils.get_column_str(column) for column in columns_base]
-        col_samples = await self.get_column_sample_values(columns=columns_base)
-        return columns, col_samples
 
     async def get_column_sample_values(self, columns: list[sch.DBColumn]) -> str:
         """Find example values from the where clause to improve accuracy"""
