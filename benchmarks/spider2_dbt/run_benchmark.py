@@ -70,6 +70,27 @@ def sql_ground_build() -> str:
     return f"{dist.version}" + (f" from {url}{commit}" if url else "") + sqlglot
 
 
+def core_commit() -> str:
+    """The repo commit the run's basejump-core is at (it is installed editable from basejump-core/), with "+dirty"
+    when basejump-core/ has uncommitted changes."""
+    from benchmarks.spider2_dbt.common import REPO_ROOT
+
+    head = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True
+    )
+    last = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "log", "-1", "--format=%h", "--", "basejump-core"],
+        capture_output=True,
+        text=True,
+    )
+    dirty = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "status", "--porcelain", "--", "basejump-core"], capture_output=True, text=True
+    )
+    return f"HEAD {head.stdout.strip()}, last basejump-core change {last.stdout.strip()}" + (
+        " +dirty" if dirty.stdout.strip() else ""
+    )
+
+
 def token_totals(calls: list[dict]) -> dict:
     out: dict = {}
     for call in calls:
@@ -173,11 +194,27 @@ class Runner:
                 line["connection"] = {k: v for k, v in conn.items() if k != "key"}
                 prep_seconds += round(time.monotonic() - t_mirror, 1)
                 first = brief
+                mode = self.args.harness_pack
+                if mode == "off":
+                    line["context_pack"] = {"mode": "off", "included": "off", "tokens": 0}
+                else:
+                    # The baseline's pack, same builder and budget: in the system prompt after the tool instructions
+                    # (system) or after the brief like the baseline (user); what did not fit is named, for the tools
+                    pack, pack_info = prompts.context_pack(record, work, self.args.context_budget)
+                    where = "below" if mode == "system" else "in the task message"
+                    system += "\n" + prompts.harness_pack_note(pack_info, where)
+                    if mode == "system":
+                        system += "\n\n" + pack
+                    else:
+                        first = brief + "\n\n" + pack
+                    included = "truncated" if pack_info["truncated"] else "whole"
+                    line["context_pack"] = {**pack_info, "mode": mode, "included": included}
                 solver = harness.HarnessSolver(
                     env=self.harness_env,
                     conn_id=conn["conn_id"],
                     system=system,
                     max_tool_calls=self.args.max_tool_calls,
+                    sql_checks=self.args.harness_checks,
                 )
             (logs / "system.md").write_text(system)
             line["prep_seconds"] = prep_seconds
@@ -367,6 +404,12 @@ class Runner:
                     "plumbing": self.args.plumbing,
                     "sql_ground": sql_ground_build(),
                     "basejump_core": importlib.metadata.version("basejump-core"),
+                    "basejump_core_commit": core_commit(),
+                    "harness_mode": (
+                        {"sql_checks": self.args.harness_checks, "pack": self.args.harness_pack}
+                        if "harness" in arms
+                        else None
+                    ),
                     "args": {k: v for k, v in vars(self.args).items()},
                 },
             )
@@ -487,6 +530,18 @@ def main() -> None:
     parser.add_argument("--plumbing", action="store_true", help="Label the run as a plumbing run, not a result")
     parser.add_argument("--max-rounds", type=int, default=3)
     parser.add_argument("--max-tool-calls", type=int, default=30, help="Harness tool-call limit per round")
+    parser.add_argument(
+        "--harness-checks",
+        choices=["none", "sql_ground", "full"],
+        default="full",
+        help="The harness agent's SQL checks (DataChatAgent sql_checks)",
+    )
+    parser.add_argument(
+        "--harness-pack",
+        choices=["system", "user", "off"],
+        default="system",
+        help="Where the harness gets the baseline's context pack: its system prompt, the round 1 message, or not",
+    )
     parser.add_argument("--max-output-tokens", type=int, default=32000, help="Both arms; also the floor for tools")
     parser.add_argument("--llm-timeout", type=float, default=600, help="Seconds per model call, both arms")
     parser.add_argument("--context-budget", type=int, default=60000, help="Baseline context pack, in tokens")

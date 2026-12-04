@@ -64,21 +64,49 @@ lower case. Large tables may be cut to their first rows in the mirror, so counts
 in DuckDB.
 1. Find the relevant tables with the table tools (get_sql_tables, list_tables, search_tables, get_table_schemas) to \
 see their exact columns.
-2. Read the dbt code of existing models you build on with get_dbt_code, to learn their dbt names, how their columns \
-are derived and what they select from.
-3. Look at the data and check your logic with run_sql. run_sql runs ONE plain read-only SELECT on the Postgres \
-mirror, so it must be Postgres SQL with schema.table names: never ref(), source() or other Jinja there.
-4. The dbt models you answer with run on DuckDB, not Postgres: write them in DuckDB SQL with ref() and source().
+2. Read the dbt code of an existing model you build on with get_dbt_code, to learn its dbt name, how its columns \
+are derived and what it selects from.
+3. Before you write a model, search the code of all models at once with search_dbt_code to find where a column, \
+expression, filter value, macro call or convention appears across sibling models (for example how other models \
+derive the same column, or which macro they call for it), and follow what they do. It is plain text and \
+case-insensitive by default; compiled=true searches the compiled SQL. The two dbt tools are only offered when the \
+project has dbt code stored for the tables you can query.
+4. Look at the data and check your logic with run_sql. run_sql runs ONE plain read-only SELECT on the Postgres \
+mirror, so it must be Postgres SQL with schema.table names: never ref(), source() or other Jinja there. A query \
+that passes its checks runs on the first call; otherwise it tells you what to fix.
+5. The dbt models you answer with run on DuckDB, not Postgres: write them in DuckDB SQL with ref() and source().
 Do not answer before you have looked at the tables and columns your models use."""
 
 ORDER_BY_HINT = """
 Queries you run with run_sql must not use ORDER BY (the SQL checker wrongly rejects ORDER BY on joined columns)."""
+
+# How the harness's static context pack is introduced (--harness-pack system or user)
+PACK_WHOLE = """
+# Project context #
+The project context (the DuckDB schema and the project's files, as they were before you wrote anything) is given \
+{where} complete: read it first and use the tools for what it does not show (the data, and the code of package \
+models)."""
+PACK_TRUNCATED = """
+# Project context #
+The project context (the DuckDB schema and the project's files, as they were before you wrote anything) is given \
+{where}, but it did not fit whole: these parts were left out and are reachable with the tools (get_dbt_code and \
+search_dbt_code for model code, the table tools for schemas): {left_out}."""
 
 
 def system_prompt(arm: str, order_by_hint: bool = False) -> str:
     if arm in ("baseline", "sqlground"):  # the sqlground arm is the baseline plus a check: same prompt
         return SYSTEM_COMMON + "\n" + SYSTEM_BASELINE
     return SYSTEM_COMMON + "\n" + SYSTEM_HARNESS + (ORDER_BY_HINT if order_by_hint else "")
+
+
+def harness_pack_note(pack_info: dict, where: str, max_listed: int = 40) -> str:
+    """The text that introduces the harness's context pack (`where`: "below" or "in the task message"): whole, or
+    truncated with what was left out."""
+    if not pack_info["truncated"]:
+        return PACK_WHOLE.format(where=where)
+    left = pack_info["left_out"]
+    listed = ", ".join(left[:max_listed]) + (f", and {len(left) - max_listed} more" if len(left) > max_listed else "")
+    return PACK_TRUNCATED.format(where=where, left_out=listed)
 
 
 def trim(text: str, limit: int) -> str:

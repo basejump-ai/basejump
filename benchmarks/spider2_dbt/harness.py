@@ -4,7 +4,6 @@ Importing this module maps the repo's .env names to basejump-core's settings and
 library (listed in the README under "Patches to basejump-core"); nothing under basejump-core/ is changed:
 
 - every Redis index Basejump writes is named with the prefix spider2_dbt_pclient
-- the semantic cache lookup returns no cached prompts (it fails on this machine's torch build; off for every run)
 - a tool that resets the LLM's max output tokens (run_sql sets 2000) cannot set it below the run's max output tokens
 - the agent's LLM gets the run's API timeout and retry count (llama-index defaults: 60 s and 3)
 - embedding token counts are read before basejump saves and resets them, and indexing's embedding calls are counted
@@ -53,7 +52,6 @@ from basejump.core.database.session import LocalSession  # noqa: E402
 from basejump.core.models import enums  # noqa: E402
 from basejump.core.models import schemas as sch  # noqa: E402
 from basejump.core.models.ai import catalog as catalog_module  # noqa: E402
-from basejump.core.service.agents.memory.semantic import base as semantic_base  # noqa: E402
 from basejump.core.service.agents.setup import AgentSetup  # noqa: E402
 from basejump.core.service.agents.tools import utils as tool_utils  # noqa: E402
 from basejump.core.service.agents.types.data_chat import DataChatAgent  # noqa: E402
@@ -86,11 +84,6 @@ def apply_patches(config: ModelConfig) -> None:
         _PATCHED["config"] = config
         return
     _PATCHED["config"] = config
-
-    async def no_cached_prompts(self, *args, **kwargs):
-        return []
-
-    semantic_base.SemanticMemory.get_cached_prompts = no_cached_prompts  # type: ignore[method-assign]
 
     original_update = tool_utils.update_llm_tokens
 
@@ -186,8 +179,8 @@ def conn_params_for(task: str, record: dict, database: str) -> sch.SQLDBSchema:
         schemas=[sch.DBSchema(schema_nm=schema) for schema in schemas],
         include_default_schema=False,
         database_desc=f"Read-only Postgres mirror of the DuckDB database of Spider2-dbt task {task}.",
-        # Appended to the get_dbt_code tool description, which OpenAI caps at 1,024 characters with it: at most 53
-        data_source_desc=f"dbt project data, task {task}"[:53],
+        # Appended to the dbt tools' descriptions, which basejump-core cuts to the room the 1,024-character limit leaves
+        data_source_desc=f"dbt project data, task {task}",
         ssl=False,
     )
 
@@ -271,6 +264,7 @@ class HarnessSolver:
     conn_id: int
     system: str
     max_tool_calls: int = 30
+    sql_checks: str = "full"  # DataChatAgent's sql_checks: none, sql_ground or full
     history: list = field(default_factory=list)
     calls: list[dict] = field(default_factory=list)
     embedding_tokens: int = 0
@@ -321,6 +315,10 @@ class HarnessSolver:
             conn_id=self.conn_id,
             chat_history=history,
             max_iterations=self.max_tool_calls,
+            sql_checks=enums.SQLChecks(self.sql_checks.upper()),
+            # No verified SQL queries exist for these connections, so the lookup (the semantic cache's vectorizer,
+            # which cannot load on this machine's torch build) is off in every run
+            use_sql_examples=False,
         )
         # Keep the agent's own final text: _chat_base post-processes it (drops sentences with "Option 1:", removes
         # "Answer:" and "Thought:"), which could alter code
@@ -388,20 +386,68 @@ class HarnessSolver:
             self.trace.append({"round": round_no, "tool": None, "error": error})
 
 
+def run_sql_outcome(output: str) -> str:
+    """What a run_sql call returned: ran (rows or none), or why it did not run."""
+    if "results of your SQL query" in output or "query returned 0 rows" in output:
+        return "ran"
+    if output.startswith("The SQL query has") or "The SQL query has" in output[:200]:
+        return "value_check" if "is compared with" in output else "table_column_check"
+    if "Review the following sample values" in output:
+        return "sample_values"
+    if output.startswith("Error running SQL query"):
+        return "database_error"
+    if "read-only" in output[:300] or "Only a single" in output[:300]:
+        return "read_only"
+    return "other"
+
+
+def dbt_tool_outcome(tool: str, output: str) -> str:
+    if tool == "get_dbt_code":
+        if output.startswith(("There is no table named", "More than one table is named")):
+            return "no_such_table"
+        if output.startswith("dbt doesn't build or describe"):
+            return "no_dbt_code"
+        if "couldn't be read because of an internal error" in output:
+            return "internal_error"
+        return "code"
+    if output.startswith("Nothing matched"):
+        return "no_match"
+    if output.startswith("No model you can query"):
+        return "nothing_searchable"
+    if "couldn't be searched because of an internal error" in output:
+        return "internal_error"
+    return "matches"
+
+
+def tool_name(call: dict) -> str:
+    """A trace entry's tool name without the connection suffix (run_sql_12 -> run_sql)."""
+    name = call["tool"]
+    return name.rsplit("_", 1)[0] if name.rsplit("_", 1)[-1].isdigit() else name
+
+
 def trace_summary(trace: list[dict]) -> dict:
-    """Counts of the agent's tool calls by tool (connection suffix removed) and run_sql outcomes."""
+    """Counts of the agent's tool calls by tool (connection suffix removed), run_sql outcomes (and whether each
+    distinct query ran on its first call), and the dbt tools' outcomes."""
     by_tool: dict[str, int] = {}
-    run_sql = {"calls": 0, "ran": 0, "order_by": 0, "order_by_ran": 0}
+    run_sql: dict = {"calls": 0, "outcomes": {}, "distinct_queries": 0, "ran_first_call": 0, "order_by": 0}
+    dbt: dict[str, dict[str, int]] = {}
+    seen: set[str] = set()
     for call in trace:
         if not call.get("tool"):
             continue
-        name = call["tool"].rsplit("_", 1)[0] if call["tool"].rsplit("_", 1)[-1].isdigit() else call["tool"]
+        name = tool_name(call)
         by_tool[name] = by_tool.get(name, 0) + 1
         if name == "run_sql":
+            outcome = run_sql_outcome(call["output"])
             run_sql["calls"] += 1
-            ran = "results of your SQL query" in call["output"] or "query returned 0 rows" in call["output"]
-            run_sql["ran"] += ran
-            if "order by" in call["args"].lower():
-                run_sql["order_by"] += 1
-                run_sql["order_by_ran"] += ran
-    return {"tool_calls": sum(by_tool.values()), "by_tool": by_tool, "run_sql": run_sql}
+            run_sql["outcomes"][outcome] = run_sql["outcomes"].get(outcome, 0) + 1
+            run_sql["order_by"] += "order by" in call["args"].lower()
+            query = " ".join(call["args"].split())
+            if query not in seen:
+                seen.add(query)
+                run_sql["distinct_queries"] += 1
+                run_sql["ran_first_call"] += outcome == "ran"
+        elif name in ("get_dbt_code", "search_dbt_code"):
+            outcome = dbt_tool_outcome(name, call["output"])
+            dbt.setdefault(name, {})[outcome] = dbt.setdefault(name, {}).get(outcome, 0) + 1
+    return {"tool_calls": sum(by_tool.values()), "by_tool": by_tool, "run_sql": run_sql, "dbt_tools": dbt}

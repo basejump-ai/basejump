@@ -40,8 +40,16 @@ basejump-core (see [The sqlground arm](#the-sqlground-arm)).
      files, the project's model SQL, its macros and its other yml files, in that order, until `--context-budget`
      tokens (default 60,000). The run line records whether it was cut and what was left out.
    - Harness: `DataChatAgent` restricted to the task's connection, with a system prompt that tells it to explore the
-     Postgres mirror with its tools (table search and schemas, `get_dbt_code`, `run_sql`) in Postgres SQL, and to
-     answer with DuckDB SQL. `--max-tool-calls` (default 30, the official agent's step limit) per round.
+     Postgres mirror with its tools (table search and schemas, `get_dbt_code`, `search_dbt_code` to find a column,
+     expression or convention across sibling models before writing one, `run_sql`) in Postgres SQL, and to answer
+     with DuckDB SQL. `--max-tool-calls` (default 30, the official agent's step limit) per round.
+     `--harness-checks none|sql_ground|full` (default `full`) is the agent's `sql_checks`: the accuracy checks
+     `run_sql` applies before it runs a query (see basejump-core's README, "How the agent runs SQL").
+     `--harness-pack system|user|off` (default `system`) gives the harness the baseline's context pack (same builder,
+     same `--context-budget`): after the tool instructions in its system prompt, after the brief in its round 1
+     message like the baseline, or not at all. The system prompt says whether the pack is whole or, when the budget
+     cut it, which parts were left out and that the tools reach them. The run line's `context_pack` records the mode,
+     whether it was included whole, truncated or off, and its tokens.
    - The runner writes the file blocks into the work folder (`data/spider2_dbt/work/<run>/<arm>/<task>/`; paths
      outside the project, `profiles.yml`, `.duckdb`, `target/` and `logs/` are refused), runs `dbt run` on the whole
      project on DuckDB (`--dbt-timeout`), and stops when dbt reports no error and every missing model was built.
@@ -126,10 +134,13 @@ Each run appends one JSON line per task and arm to `data/spider2_dbt/runs/<run-n
 rerun with the same name skips the pairs already there (delete a line to redo it). A line holds the task, arm, model,
 rounds used and per round the files written and the dbt outcome (models ok, errors trimmed, skipped), whether every
 missing model was produced, the LLM calls and tokens (input, output, cached and reasoning, for the large and small
-model, and embedding tokens for the harness), the harness's tool-call summary, the context pack's size (baseline),
-preparation and solving time, any exception, and after scoring the evaluator's verdict. Prompts, answers, dbt logs and
-the harness's tool trace of every round are in `data/spider2_dbt/work/<run>/<arm>/<task>.rounds/`. Scores are in
-`<run-name>.scores.json`, run settings in `<run-name>.meta.json`, and the model API requests of each invocation by
+model, and embedding tokens for the harness), the harness's tool-call summary (calls by tool; `run_sql` outcomes:
+ran, stopped by the table and column check or the value check, database error, and how many distinct queries ran on
+their first call; the dbt tools' outcomes), the context pack's size, preparation and solving time, any exception, and
+after scoring the evaluator's verdict. Prompts, answers, dbt logs and the harness's tool trace of every round are in
+`data/spider2_dbt/work/<run>/<arm>/<task>.rounds/`. Scores are in `<run-name>.scores.json`, run settings in
+`<run-name>.meta.json` (with the basejump-core commit and the harness's checks and pack mode), and the model API
+requests of each invocation by
 endpoint and HTTP status (429: rate limited; retries included) in `<run-name>.http.jsonl`.
 
 Other flags: `--limit N`, `--concurrency N` (task/arm pairs in parallel, default 6, which ran without a single 429 in
@@ -199,8 +210,9 @@ same name in another schema (apple_store001: `main.apple_store_country_codes` fo
 The runner changes no library code; `harness.py` patches it from outside, the same way for every run:
 
 - `vector_utils.REDIS_PARTITION_PREFIX = "spider2_dbt_pclient"`, so the benchmark never touches other indexes.
-- `SemanticMemory.get_cached_prompts` returns no cached prompts: the semantic cache fails on the Intel Mac's torch
-  2.2.2 build, so it is off for every run.
+- Not a patch but a setting: `DataChatAgent(use_sql_examples=False)`. These connections have no verified SQL
+  queries, and the lookup goes through the semantic cache, whose vectorizer fails to load on the Intel Mac's torch
+  2.2.2 build. The semantic answer cache (`use_semantic_cache`) is off by default.
 - `tools.utils.update_llm_tokens` never sets the LLM's max output tokens below `--max-output-tokens` (`run_sql` resets
   it to 2,000, too few for long SQL files and for a reasoning model's reasoning tokens).
 - `AICatalog.get_azure_llm` sets the LLM's API timeout and retry count to the run's (llama-index defaults to 60 s).
@@ -214,7 +226,8 @@ The runner changes no library code; `harness.py` patches it from outside, the sa
 How the two arms differ, on purpose:
 
 - Tools: the harness explores the data with Basejump's tools; the baseline has none and gets a static context pack
-  instead (schema and project files, no data values). The harness gets no context pack.
+  instead (schema and project files, no data values). The harness gets the same pack with `--harness-pack system` or
+  `user`, none with `off` (the `astra-full-v2` harness had none).
 - The harness explores a Postgres mirror, not the DuckDB database dbt runs on. Its exploration queries are Postgres
   SQL and its answers DuckDB SQL; names are lowercased in the mirror, views of the DuckDB file are tables there, column
   types can differ (STRUCT, MAP and UNION columns are JSON text, HUGEINT is DECIMAL), and tables over the row cap are
@@ -222,8 +235,9 @@ How the two arms differ, on purpose:
 - The harness's system prompt adds the tool instructions; its token counts include the small model and embeddings.
 - The tool-call limit (30) applies per round; a round that reaches it ends without an answer (llama-index replaces the
   answer with "Reached max iterations."), and the next round's feedback says so.
-- The harness's `run_sql` answers the first call for a new query with a planning prompt that repeats the whole
-  original prompt (the task brief), which costs input tokens on every new query.
+- Runs before the planning step was removed from `run_sql` (`astra-full-v2` and earlier) answered the first call for
+  each new query with a planning prompt that repeated the task brief; the harness of those runs also lost round 1 on
+  briefs over the embedding model's 8,192-token limit, which basejump-core now logs and skips.
 
 Where the setup departs from the official Spider2-dbt agent setting:
 
@@ -250,5 +264,5 @@ Scoring and data:
   syntax errors) until the solver fixes the yml; gitcoin001 has no database at all, so Basejump refuses to register it
   (no schema) and its harness line records an exception (it has no gold either); tpch002's database lacks most of
   its source tables.
-- `run_sql` in the harness checks queries with sql-ground; until the ORDER BY fix is released, it rejects some ORDER BY
-  clauses on joined columns.
+- `run_sql` in the harness checks queries with sql-ground (`--harness-checks sql_ground` or `full`); until the ORDER BY
+  fix is released, it rejects some ORDER BY clauses on joined columns.
