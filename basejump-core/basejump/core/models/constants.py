@@ -7,6 +7,7 @@ TABLE_SCHEMAS_TOOL_NM_PREFIX = "get_table_schemas"
 VIS_TOOL_NM = "plot_tool"
 DOCS_TOOL_NM = "docs_tool"
 DBT_CODE_TOOL_NM_PREFIX = "get_dbt_code"
+SEARCH_DBT_CODE_TOOL_NM_PREFIX = "search_dbt_code"
 SQL_OPTION_1 = "Provide an answer to the user's original prompt using the results provided above from the SQL query"
 SQL_OPTION_2_SUFFIX = "to ask a follow-up question to get other available relevant table information"
 SQL_OPTION_3_SUFFIX = "to run another query in order to finish answering the user's question"
@@ -76,6 +77,10 @@ def get_docs_tool_nm(db_id: int) -> str:
 
 def get_dbt_code_tool_nm(conn_id: int) -> str:
     return f"{DBT_CODE_TOOL_NM_PREFIX}_{conn_id}"
+
+
+def get_search_dbt_code_tool_nm(conn_id: int) -> str:
+    return f"{SEARCH_DBT_CODE_TOOL_NM_PREFIX}_{conn_id}"
 
 
 # Descriptions

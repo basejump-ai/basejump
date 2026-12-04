@@ -126,8 +126,9 @@ will be ignored; using memory's chat history instead."""
             sql_tool_context = await tool_utils.get_sql_tool_context(service_context=self.service_context, conn=conn)
             self.sql_tool_contexts.append(sql_tool_context)
         await self.db.commit()  # NOTE: Closing transaction to avoid idle in transaction
-        # The databases whose dbt project has code stored, which also get the dbt code tool. A database indexed from
-        # the database itself has no dbt project, and a project without any code has nothing for the tool to show.
+        # The databases whose dbt project has code stored, which also get the dbt code tools (read and search). A
+        # database indexed from the database itself has no dbt project, and a project without any code has nothing
+        # for the tools to show.
         # These are looked up after the connections have been read and committed, since a rollback expires the
         # connection objects
         dbt_code_db_ids = set()
