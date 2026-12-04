@@ -65,6 +65,14 @@ and the Jinja SQL, file path, materialization and upstream tables). It only answ
 query, but the code is shown as dbt has it, so it can name upstream tables and columns the connection can't query.
 Manifests with schema v12 (dbt 1.8 and later) are supported.
 
+### Chat history and the embedding model's input limit
+After each answer the chat's messages are indexed into a vector memory in Redis, which later turns search for
+earlier messages. Each user message is embedded whole, together with the answers that follow it, without chunking or
+truncation, and the embedding model limits its input: 8,192 tokens for OpenAI's text-embedding-3 models. A message
+over the limit is therefore not indexed into vector memory until chunking or truncation is added. The error is logged
+with the message's uuid, the answer is still returned, and the message stays in the chat history in the database,
+from which the next turn still gets the latest prompt and answer.
+
 ### Try Basejump Cloud
 If you want to see the basejump open source project in action, you can check out https://basejump.ai/ to see how we implemented it.
 Docs on using the web interface can be found here: https://docs.basejump.ai/
