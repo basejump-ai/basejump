@@ -17,7 +17,7 @@ from basejump.core.database.manager import TableManager
 from basejump.core.models import constants, enums, errors
 from basejump.core.models import schemas as sch
 from basejump.core.service.agents.message import ChatMessageHandler
-from basejump.core.service.agents.tools.base import BaseTool
+from basejump.core.service.agents.tools.base import BaseTool, describe_tool
 
 logger = set_logging(handler_option="stream", name=__name__)
 
@@ -30,18 +30,14 @@ MAX_TAGS_LISTED = 50
 MAX_EPHEMERAL_LISTED = 50
 MAX_UPSTREAM_LISTED = 25
 
+# Followed by the connection's description (describe_tool), so it is kept short enough to leave that room
 TOOL_DESCRIPTION = """\
-Returns the dbt code that builds a table of this database: the compiled SQL that runs in the warehouse (when \
-available) and the dbt SQL as written with its Jinja, the file path, the materialization and the upstream tables it \
-selects from. Call it again with an upstream table name to step upstream. The code can name tables that you can't \
-query: only query the tables in the table information. \
-Use it when the table and column descriptions don't answer how the data was produced, for example: how a column is \
-derived or calculated, which filters, joins or deduplication the model applies (and so which rows are in the \
-table), what a coded value or flag means, or which of two similar tables to use. \
-Don't use it to find tables or columns (use the table retrieval tool for that), or when the descriptions already \
-answer the question. Pass the table name as it appears in the table information, preferably schema.table."""
-# Followed by the connection's description, which tells the tools of several connections apart
-DATA_SOURCE_DESCRIPTION_INTRO = " Here is a description of the SQL database connection: "
+Returns the dbt code that builds a table: the compiled SQL when available, the dbt SQL as written, its file, \
+materialization and upstream tables. Call it again with an upstream table to step upstream. The code can name \
+tables that you can't query: only query the tables in the table information. Use it when the table and column \
+descriptions don't say how the data was produced: how a column is derived, which filters, joins or deduplication \
+decide the rows, what a coded value means, or which of two similar tables to use. Don't use it to find tables or \
+columns. Pass the table name as the table information shows it, preferably schema.table."""
 
 
 def cut_meta(meta_json: str, max_chars: int = MAX_META_CHARS) -> str:
@@ -115,10 +111,7 @@ class DbtCodeTool(BaseTool):
 
     @property
     def tool_description(self) -> str:
-        description = TOOL_DESCRIPTION
-        if self.conn_params.data_source_desc:
-            description += DATA_SOURCE_DESCRIPTION_INTRO + self.conn_params.data_source_desc
-        return description
+        return describe_tool(TOOL_DESCRIPTION, data_source_desc=self.conn_params.data_source_desc)
 
     def get_tool(self) -> FunctionTool:
         func = self.get_dbt_code
