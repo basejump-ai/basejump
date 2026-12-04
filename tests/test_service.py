@@ -1,42 +1,20 @@
 from basejump.core.service.agents.utils import parse_message
 
 
-def test_message_parsing():
+def test_message_parsing_keeps_thoughts_and_drops_tool_calls():
     text = """
-    Here’s my plan for your request:
+    I will look up the claims tables first.
 
-    >> Identify the filters for the query based on the initial user prompt: Claims related to type 2 diabetes
-    - Filter for claims that are associated with the chronic condition “Type 2 Diabetes.”
+    Calling run_sql_1 with {"sql_query": "SELECT 1"}
 
-    >> Determine if you have enough information or if you need to ask the user clarifying questions.
-    - The filter “Type 2 Diabetes” is clear and matches the chronic condition value set.
-
-    I will now retrieve claims related to type 2 diabetes, including claim ID, person ID, claim start date, claim type, payer, plan, paid amount, and charge amount. If you want additional details or a specific time frame, let me know!
-    """  # noqa
-
-    message_result = parse_message(text=text)
-    message = "\n\n".join(message_result)
-    assert (
-        message
-        == "Here’s my plan for your request:\n\nI will now retrieve claims related to type 2 diabetes, including claim ID, person ID, claim start date, claim type, payer, plan, paid amount, and charge amount. If you want additional details or a specific time frame, let me know!"  # noqa
-    )
-    text = """
-    Here’s my plan for your request:
-    >> Identify the filters for the query based on the initial user prompt: Claims related to type 2 diabetes
-    - Filter for claims that are associated with the chronic condition “Type 2 Diabetes.”
-
-    I will now retrieve claims related to type 2 diabetes.
-    >> Determine if you have enough information or if you need to ask the user clarifying questions.
-    - The filter “Type 2 Diabetes” is clear and matches the chronic condition value set.
-
-    This will include claim ID, person ID, claim start date, claim type, payer, plan, paid amount, and charge amount. If you want additional details or a specific time frame, let me know!
-    """  # noqa
-    message_result = parse_message(text=text)
-    message = "\n\n".join(message_result)
-    assert (
-        message
-        == """Here’s my plan for your request:\n\nI will now retrieve claims related to type 2 diabetes.\n\nThis will include claim ID, person ID, claim start date, claim type, payer, plan, paid amount, and charge amount. If you want additional details or a specific time frame, let me know!"""  # noqa
-    )
-
-
-test_message_parsing()
+    Plan:
+    >> Filter for claims that are associated with the chronic condition "Type 2 Diabetes."
+    - The filter "Type 2 Diabetes" is clear and matches the chronic condition value set.
+    """
+    # Plans were hidden while the SQL tool asked for them in a set format; one the model writes itself is a thought
+    assert parse_message(text=text) == [
+        "I will look up the claims tables first.",
+        "Plan:",
+        '>> Filter for claims that are associated with the chronic condition "Type 2 Diabetes."',
+        '- The filter "Type 2 Diabetes" is clear and matches the chronic condition value set.',
+    ]

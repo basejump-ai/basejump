@@ -286,7 +286,6 @@ def _sql_tool(schemas=None):
     tool = SQLRunnerTool.__new__(SQLRunnerTool)
     tool.sqlglot_dialect = "postgres"
     tool.schemas = schemas or []
-    tool.sql_query_created = True
 
     async def must_not_run(*args, **kwargs):
         raise AssertionError("Rejected SQL must not be verified or run")
@@ -300,7 +299,6 @@ def test_sql_tool_returns_rejection_to_the_llm():
     tool = _sql_tool()
     msg = asyncio.run(tool.run_sql("WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d"))
     assert msg.startswith("Only a single read-only query can be run")
-    assert tool.sql_query_created is False
 
 
 def test_sql_tool_returns_parse_error_to_the_llm():
@@ -335,7 +333,6 @@ def test_sql_tool_passes_read_only_sql_on():
 def test_sql_tool_returns_runner_rejection_to_the_llm():
     """If the deeper check in ClientQueryRunner rejects the SQL, the LLM still gets a message it can act on."""
     tool = SQLRunnerTool.__new__(SQLRunnerTool)
-    tool.sql_query_created = True
 
     async def reject(sql_query):
         raise errors.ReadOnlySQLError("The query contains a DROP operation.")
@@ -343,7 +340,6 @@ def test_sql_tool_returns_runner_rejection_to_the_llm():
     tool.run_ai_sql_query = reject
     msg = asyncio.run(tool._run_sql("SELECT 1"))
     assert msg.startswith("Only a single read-only query can be run")
-    assert tool.sql_query_created is False
 
 
 # The length limit

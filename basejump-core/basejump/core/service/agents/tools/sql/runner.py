@@ -16,8 +16,7 @@ from basejump.core.database.manager import TableManager
 from basejump.core.database.result import store
 from basejump.core.models import constants, enums, errors
 from basejump.core.models import schemas as sch
-from basejump.core.models.prompts import CREATE_SQL_QUERY_PROMPT, get_sql_result_prompt
-from basejump.core.service.agents.memory.semantic import SemanticMemory
+from basejump.core.models.prompts import get_sql_result_prompt
 from basejump.core.service.agents.message import ChatMessageHandler
 from basejump.core.service.agents.tools import utils as tool_utils
 from basejump.core.service.agents.tools.base import BaseTool, describe_tool
@@ -27,6 +26,8 @@ from basejump.core.service.agents.utils import get_title_description
 
 logger = set_logging(handler_option="stream", name=__name__)
 
+# How many times in a row the same query may be sent again: the chat stops at the next one, so a query runs at most
+# 1 + STUCK_IN_LOOP_MAX_CT times in a row
 STUCK_IN_LOOP_MAX_CT = 3
 
 
@@ -46,7 +47,6 @@ class SQLRunnerTool(BaseTool):
         prompt_metadata: sch.PromptMetadata,
         chat_metadata: sch.ChatMetadata,
         select_sample_values: bool = False,
-        use_sql_examples: bool = True,
         use_docs: bool = False,
     ):
         # Set passed variables
@@ -60,7 +60,6 @@ class SQLRunnerTool(BaseTool):
         self.db_id = sql_tool_context.db_id
         self.db_uuid = sql_tool_context.db_uuid
         self.select_sample_values = select_sample_values
-        self.use_sql_examples = use_sql_examples
         self.verbose = sql_tool_context.verbose
         self.chat_metadata = chat_metadata
         self.prompt_metadata = prompt_metadata
@@ -70,7 +69,6 @@ class SQLRunnerTool(BaseTool):
         # Set variables
         self.sqlglot_dialect = enums.DB_TYPE_TO_SQLGLOT_DIALECT_LKUP[self.client_conn_params.database_type]
         self.schemas = self.client_conn_params.schemas or []
-        self.sql_query_created = False
         self.prior_sql_query: Optional[str] = None
         self.stuck_in_loop_ct = 0
         self.col_check_ct = 0
@@ -105,67 +103,6 @@ class SQLRunnerTool(BaseTool):
         if self.chat_metadata.verify_mode == enums.VerifyMode.STRICT and user_role < admin_role:
             raise errors.StrictModeFlagged
 
-    async def _get_sql_examples(self) -> str:
-        semantic_memory = SemanticMemory(
-            redis_client_async=self.service_context.redis_client_async, client_id=self.prompt_metadata.client_id
-        )
-        semcache_responses = await semantic_memory.get_cached_prompts(
-            prompt=self.prompt_metadata.initial_prompt,
-            client_id=self.prompt_metadata.client_id,
-            distance_threshold=constants.REDIS_SEMCACHE_SIMILAR_DISTANCE,
-            db_uuid=str(self.db_uuid),
-            num_results=constants.SQL_QUERY_EXAMPLE_CT,
-        )
-        if not semcache_responses:
-            logger.debug("No semantically similar response found")
-            return ""
-        else:
-            # TODO: Update schemas to the correct connection in the SQL query examples if not the current connection
-            sql_query_example_prompt = """Here are some examples of prior prompts and the SQL queries that were \
-used previously and that users marked as correct. If you reuse one of these, make sure to update the schemas to \
-be correct:"""
-            single_sql_query_example = """\
-\nPrompt: {prompt}
-SQL Query Answer: {sql_query}\n
-                """
-            for semcache_response in semcache_responses:
-                sql_query_example_prompt += single_sql_query_example.format(
-                    prompt=semcache_response.prompt, sql_query=semcache_response.sql_query
-                )
-            return sql_query_example_prompt
-
-    async def create_sql_query(self, initial_sql_query: str):
-        """This function is used to create a plan to create a correct SQL query."""
-        logger.info("Here is the initial SQL query: %s", initial_sql_query)
-        self.sql_query_created = True
-
-        # Set variables
-        sql_query_example_prompt = ""
-        intermediate_instructions = ""
-
-        # Get initial instructions
-        initial_instructions = CREATE_SQL_QUERY_PROMPT.format(prompt=self.prompt_metadata.initial_prompt)
-
-        # Get SQL examples
-        if self.use_sql_examples:
-            sql_query_example_prompt = await self._get_sql_examples()
-            if sql_query_example_prompt:
-                logger.debug("Found the following SQL examples: %s", sql_query_example_prompt)
-        # Get sample values
-        if self.select_sample_values:
-            sampler = SQLSampler(sqlglot_dialect=self.sqlglot_dialect, conn_params=self.client_conn_params)
-            columns, sample_values = await sampler.get_select_sample_values(sql_query=initial_sql_query)
-            if sample_values and columns:
-                intermediate_instructions = f"""\n- Here are some sample values for the columns selected \
-in your query: {sample_values}\n"""
-        # Get final instructions
-        final_instructions = """\n
-After stating your plan, do one of the following:
-- Option 1: Ask the user a clarifying question.
-- Option 2: Run this tool again to run your original or updated SQL query.
-"""
-        return sql_query_example_prompt + initial_instructions + intermediate_instructions + final_instructions
-
     def _sql_query_to_run(self, sql_query: str) -> str:
         """The checked version of the query: with the names the database only finds spelled exactly quoted"""
         if self.checked_sql_query and self.checked_sql_query[0] == sql_query:
@@ -192,6 +129,11 @@ After stating your plan, do one of the following:
         return None
 
     async def _check_prior_sql(self, sql_query: str):
+        """Stop the chat when the LLM keeps sending the query it sent last.
+
+        Counts the calls in a row with exactly the same query that pass the table and column checks. The prior
+        query is the last one that ran, or the last different query that reached this check.
+        """
         if self.prior_sql_query:
             if self.prior_sql_query == sql_query:
                 self.stuck_in_loop_ct += 1
@@ -203,13 +145,12 @@ After stating your plan, do one of the following:
             try:
                 sql_similarity = compare_queries(self.prior_sql_query, sql_query, self.sqlglot_dialect)
                 if sql_similarity not in [QuerySimilarity.IDENTICAL, QuerySimilarity.EQUIVALENT]:
-                    self.sql_query_created = False  # Check query again if using different tables
                     self.prior_sql_query = sql_query
             except Exception as e:
                 logger.warning("Failed comparing sql queries: %s", str(e))
 
     async def _handle_unverified_columns(self, sql_query: str):
-        # Sampling the client database is opt-in, here as for the SELECT sample values
+        # Sampling the client database is opt-in
         if self.select_sample_values and not self.provided_sample_vals:
             # Get where clause sample values as a backup if column check fails
             try:
@@ -274,17 +215,6 @@ After reviewing, run this tool again to run your original or updated SQL query."
         # Check if SQL query has been previously used
         await self._check_prior_sql(sql_query)
 
-        # Create the SQL query
-        if not self.sql_query_created:
-            logger.info("Planning SQL query")
-            llm_prompt = await self.create_sql_query(initial_sql_query=sql_query)
-            if self.verbose:
-                logger.info(
-                    "Causing the AI to self-reflect on the SQL query with the following prompt: \n\n %s", llm_prompt
-                )
-            return llm_prompt
-        logger.info("SQL query plan made and SQL query created")
-
         # Verify the where clause
         logger.info("Verifying column values")
         try:
@@ -323,7 +253,6 @@ After reviewing, run this tool again to run your original or updated SQL query."
             read_only.ensure_read_only_sql(sql_query=rendered_sql_query, sqlglot_dialect=self.sqlglot_dialect)
         except errors.ReadOnlySQLError as e:
             logger.error("Rejected SQL query that is not read-only: %s", str(e))
-            self.sql_query_created = False
             return str(e)
         return None
 
@@ -343,7 +272,6 @@ After reviewing, run this tool again to run your original or updated SQL query."
             return str(e)
         except errors.ReadOnlySQLError as e:
             logger.error("Rejected SQL query that is not read-only: %s", str(e))
-            self.sql_query_created = False
             return str(e)
         except Exception as e:
             # TODO: Improve the debugging
@@ -356,7 +284,6 @@ Connection timed out. Please try again."""
             msg = f"Error running SQL query. Let's verify step by step. Try rewriting your SQL query using only the tables in the provided context. Here was the error: {str(e)[0:4000]}"  # noqa
             logger.error(msg)
             await self.db.rollback()
-            self.sql_query_created = False  # Reset so it checks it again
             return msg
         self.prior_sql_query = sql_query
         if self.verbose:

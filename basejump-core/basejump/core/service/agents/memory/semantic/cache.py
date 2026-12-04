@@ -1,3 +1,6 @@
+import asyncio
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
 from redis.asyncio import Redis as RedisAsync
@@ -16,6 +19,29 @@ from redisvl.extensions.llmcache.semantic import SemanticCache
 from redisvl.index import AsyncSearchIndex, SearchIndex
 from redisvl.utils.utils import validate_vector_dims
 from redisvl.utils.vectorize import BaseVectorizer, HFTextVectorizer
+
+VECTORIZER_MODEL = "sentence-transformers/all-mpnet-base-v2"
+# One load at a time, kept per vectorizer class so a test that replaces HFTextVectorizer gets its own
+_vectorizer_loader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="semcache-vectorizer")
+_vectorizer_loads: Dict[type, Future] = {}
+_vectorizer_lock = threading.Lock()
+
+
+async def get_default_vectorizer() -> BaseVectorizer:
+    """The semantic cache's sentence-transformers vectorizer, loaded once per process in a worker thread.
+
+    Loading the model takes seconds, and fails where torch cannot load. In a thread it does not block the event
+    loop, so a caller's timeout can give up waiting while the load goes on for later callers. A failed load is tried
+    again by the next caller.
+    """
+    vectorizer_cls = HFTextVectorizer
+    with _vectorizer_lock:
+        load = _vectorizer_loads.get(vectorizer_cls)
+        if load is None or load.cancelled() or (load.done() and load.exception() is not None):
+            load = _vectorizer_loader.submit(vectorizer_cls, model=VECTORIZER_MODEL)
+            _vectorizer_loads[vectorizer_cls] = load
+    # Shielded so a caller that stops waiting does not cancel the load for the others
+    return await asyncio.shield(asyncio.wrap_future(load))
 
 
 # Modified from the redisvl package in the semantic.py module
@@ -86,7 +112,7 @@ class AsyncSemanticCache(SemanticCache):
 
         # Set vectorizer default
         if vectorizer is None:
-            vectorizer = HFTextVectorizer(model="sentence-transformers/all-mpnet-base-v2")
+            vectorizer = await get_default_vectorizer()
 
         # Process fields and other settings
         cls.return_fields = [
