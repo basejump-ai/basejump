@@ -95,6 +95,34 @@ def duckdb_file(project: Path) -> Optional[str]:
     return files[0] if files else None
 
 
+HTTP_STATS: dict[str, dict[str, int]] = {}
+
+
+def install_http_counter() -> None:
+    """Count every model API request by endpoint kind and HTTP status, retries included (429s are rate limits).
+
+    Wraps httpx.AsyncClient.send, which the openai SDK uses for both arms (and llama-index's OpenAI and embedding
+    classes through it). Requests are attributed to the run, not to a task.
+    """
+    import httpx
+
+    if getattr(httpx.AsyncClient.send, "_counted", False):
+        return
+    original = httpx.AsyncClient.send
+
+    async def send(self, request, *args, **kwargs):
+        path = request.url.path
+        kind = next((k for k in ("responses", "chat/completions", "embeddings") if path.rstrip("/").endswith(k)), None)
+        response = await original(self, request, *args, **kwargs)
+        if kind:
+            bucket = HTTP_STATS.setdefault(kind, {})
+            bucket[str(response.status_code)] = bucket.get(str(response.status_code), 0) + 1
+        return response
+
+    send._counted = True  # type: ignore[attr-defined]
+    httpx.AsyncClient.send = send  # type: ignore[method-assign]
+
+
 def write_json(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")

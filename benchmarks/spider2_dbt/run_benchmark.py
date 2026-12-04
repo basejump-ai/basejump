@@ -22,8 +22,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from benchmarks.spider2_dbt import prompts, scoring
-from benchmarks.spider2_dbt.common import RUNS_DIR, SUBMISSIONS_DIR, WORK_DIR, load_tasks, write_json
-from benchmarks.spider2_dbt.models import GPT6_ASTRA, DirectModel, ModelConfig, default_deployment
+from benchmarks.spider2_dbt.common import (
+    HTTP_STATS,
+    RUNS_DIR,
+    SUBMISSIONS_DIR,
+    WORK_DIR,
+    install_http_counter,
+    load_tasks,
+    write_json,
+)
+from benchmarks.spider2_dbt.models import (
+    GPT6_ASTRA,
+    DirectModel,
+    ModelConfig,
+    default_deployment,
+    resource_for,
+)
 from benchmarks.spider2_dbt.prepare import dbt_run, make_work_folder, prepare_mirror, prepare_task
 
 ARMS = ("harness", "baseline", "replay")
@@ -92,8 +106,8 @@ class Runner:
             "task": tid,
             "arm": arm,
             "run": self.args.run_name,
-            "model": self.config.model,
-            "deployment": self.config.deployment,
+            "model": self.config.model if arm != "replay" else "none (replay)",
+            "deployment": self.config.deployment if arm != "replay" else None,
             "plumbing": self.args.plumbing,
             "started": datetime.now(timezone.utc).isoformat(),
             "exception": None,
@@ -236,6 +250,57 @@ class Runner:
         print(f"[{arm}] {tid}: {status} ({line['wall_seconds']}s)", flush=True)
         return line
 
+    async def prepare_only(self, tasks: list[dict], arms: list[str]) -> None:
+        """Build every task's preparation (and for the harness its mirror and indexed connection), no model calls."""
+        out = RUNS_DIR / "prepare_only.jsonl"
+        semaphore = asyncio.Semaphore(self.args.concurrency)
+
+        async def one(task: dict) -> None:
+            tid = task["instance_id"]
+            async with semaphore:
+                entry: dict = {"task": tid, "exception": None}
+                t0 = time.monotonic()
+                try:
+                    record = await self.prep(tid)
+                    run = record["build"]["run"] or {}
+                    entry.update(
+                        prep_seconds_when_built=record.get("prep_seconds"),
+                        missing=len(record["missing_models"]),
+                        unparsable_yml=len(record["unparsable_yml"]),
+                        deps_rc=record["deps"] and record["deps"]["rc"],
+                        built=len(run.get("ok") or []),
+                        failed=len(run.get("error") or {}),
+                        fatal=bool(run.get("fatal")),
+                        tables=len(record["schema"]["tables"]),
+                    )
+                    if "harness" in arms:
+                        from benchmarks.spider2_dbt import harness
+
+                        t1 = time.monotonic()
+                        mirror = await prepare_mirror(tid, record, self.args.mirror_row_cap)
+                        entry["mirror_seconds"] = round(time.monotonic() - t1, 1)
+                        entry["mirror"] = {
+                            k: mirror["report"].get(k) for k in ("loaded", "skipped", "capped", "error")
+                        }
+                        async with self.index_lock:
+                            conn = await harness.ensure_connection(self.harness_env, tid, record, mirror)
+                        entry["index"] = {k: conn.get(k) for k in ("tables_indexed", "has_dbt_code", "seconds")}
+                except Exception as e:
+                    entry["exception"] = f"{type(e).__name__}: {str(e)[:500]}"
+                entry["seconds"] = round(time.monotonic() - t0, 1)
+                with open(out, "a") as f:
+                    f.write(json.dumps(entry, default=str) + "\n")
+                print(json.dumps(entry, default=str)[:400], flush=True)
+
+        if "harness" in arms:
+            from benchmarks.spider2_dbt import harness
+
+            async with harness.HarnessSession(self.config) as env:
+                self.harness_env = env
+                await asyncio.gather(*(one(t) for t in tasks))
+        else:
+            await asyncio.gather(*(one(t) for t in tasks))
+
     async def run(self, tasks: list[dict], arms: list[str]) -> None:
         done = set()
         if self.run_file.exists():
@@ -365,7 +430,7 @@ def main() -> None:
     parser.add_argument("--run-name", default=None)
     parser.add_argument("--tasks", default=None, help="Comma-separated task ids")
     parser.add_argument("--limit", type=int, default=None, help="Only the first N tasks (after --tasks)")
-    parser.add_argument("--concurrency", type=int, default=4, help="Task/arm pairs solved in parallel")
+    parser.add_argument("--concurrency", type=int, default=6, help="Task/arm pairs solved in parallel")
     parser.add_argument("--model", default=GPT6_ASTRA, help="The model of both arms (an AIModelSchema value)")
     parser.add_argument("--deployment", default=None, help="Azure deployment name (default: per model)")
     parser.add_argument("--plumbing", action="store_true", help="Label the run as a plumbing run, not a result")
@@ -385,13 +450,18 @@ def main() -> None:
     parser.add_argument("--score-only", default=None, help="Score a saved run file and print the summary")
     parser.add_argument("--official", action="store_true", help="Also run the official evaluate.py when scoring")
     parser.add_argument("--no-score", action="store_true", help="Do not score after running")
+    parser.add_argument(
+        "--prepare-only",
+        action="store_true",
+        help="Only build the cached preparation (and the harness's mirror and index); log to runs/prepare_only.jsonl",
+    )
     args = parser.parse_args()
 
     if args.score_only:
         print_scores(asyncio.run(score_run(Path(args.score_only), args.official)))
         return
-    if not args.run_name:
-        parser.error("--run-name is required unless --score-only is given")
+    if not args.run_name and not args.prepare_only:
+        parser.error("--run-name is required unless --score-only or --prepare-only is given")
     tasks = load_tasks()
     if args.tasks:
         wanted = [t.strip() for t in args.tasks.split(",") if t.strip()]
@@ -408,10 +478,24 @@ def main() -> None:
         deployment=args.deployment or default_deployment(args.model),
         max_output_tokens=args.max_output_tokens,
         timeout=args.llm_timeout,
+        resource=resource_for(args.model),
     )
+    if args.model != GPT6_ASTRA and not args.plumbing:
+        parser.error("models other than gpt-6-astra are for plumbing runs only: add --plumbing")
     print(f"model {config.label()}{' [PLUMBING RUN]' if args.plumbing else ''}; sql-ground {sql_ground_build()}")
     runner = Runner(args, config)
+    if args.prepare_only:
+        asyncio.run(runner.prepare_only(tasks, arms))
+        return
+    install_http_counter()
+    t0 = time.monotonic()
     asyncio.run(runner.run(tasks, arms))
+    # Model API requests of this invocation by endpoint and status (429: rate limited), appended per invocation
+    http = {"finished": datetime.now(timezone.utc).isoformat(), "seconds": round(time.monotonic() - t0, 1)}
+    http.update({"concurrency": args.concurrency, "requests": HTTP_STATS})
+    with open(runner.run_file.with_suffix(".http.jsonl"), "a") as f:
+        f.write(json.dumps(http) + "\n")
+    print("model API requests by status:", json.dumps(HTTP_STATS))
     if not args.no_score:
         print_scores(asyncio.run(score_run(runner.run_file, args.official)))
 

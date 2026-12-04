@@ -25,6 +25,9 @@ from benchmarks.spider2_dbt.common import (
 )
 
 GOLD = EVAL_SUITE / "gold"
+# Tasks whose gold scores 0 or 1 against itself from one evaluation to the next (f1001: 0, 1, 1 in three runs of the
+# same gold file), so no answer passes reliably: left out of the scorable set
+UNSTABLE_GOLD = {"f1001"}
 
 
 async def score(jobs: list[dict], timeout: Optional[float] = None) -> dict[str, dict]:
@@ -76,10 +79,12 @@ async def reference(force: bool = False) -> dict:
         start_jobs.append({"task": t, "result": str(files[0]) if files else None})
     gold = await score(gold_jobs)
     start = await score(start_jobs)
+    not_scorable = {t: v["error"] or "gold does not match itself" for t, v in gold.items() if v["score"] != 1}
+    not_scorable.update({t: "the evaluator's verdict on its gold against itself varies" for t in UNSTABLE_GOLD})
     ref = {
         "tasks": len(tasks),
-        "scorable": sorted(t for t, v in gold.items() if v["score"] == 1),
-        "not_scorable": {t: v["error"] or "gold does not match itself" for t, v in gold.items() if v["score"] != 1},
+        "scorable": sorted(t for t in tasks if t not in not_scorable),
+        "not_scorable": not_scorable,
         "start_pass": sorted(t for t, v in start.items() if v["score"] == 1),
     }
     write_json(out, ref)

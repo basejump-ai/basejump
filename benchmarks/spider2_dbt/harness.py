@@ -72,10 +72,16 @@ _PATCHED: dict = {}
 
 def apply_patches(config: ModelConfig) -> None:
     """Configure the large model and patch the library from outside (once per process)."""
-    settings.large_model_info.model_name = enums.AIModelSchema(config.model)
-    assert settings.large_model_info.endpoint_info is not None
-    settings.large_model_info.endpoint_info.deployment_name = config.deployment
-    settings.large_model_info.max_tokens = config.max_output_tokens
+    # The large model of the agent: the run's model on its own Azure resource (GPT-6 Astra: BASEJUMP_AZURE_ASTRA_*), so
+    # AICatalog.get_azure_llm takes the Responses API path for it. The small and embedding models stay as in .env
+    settings.large_model_info = sch.AzureModelInfo(
+        model_name=enums.AIModelSchema(config.model),
+        endpoint_info=sch.AzureEndpointInfo(
+            endpoint=config.endpoint, api_key=config.api_key, deployment_name=config.deployment
+        ),
+        api_version=settings.large_model_info.api_version,
+        max_tokens=config.max_output_tokens,
+    )
     if _PATCHED:
         _PATCHED["config"] = config
         return

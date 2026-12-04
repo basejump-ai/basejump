@@ -52,11 +52,17 @@ tasks whose gold scores 1 against itself, with the three gold file-name aliases)
 not already pass with the untouched starting database. Both sets are computed once by `scoring.reference()` and
 cached in `data/spider2_dbt/reference/reference.json`.
 
-Every model call of both arms goes to the same model (`--model`): GPT-6 Astra by default. basejump-core calls it
-through the Responses API (`ReasoningOpenAIResponses`, no temperature or top_p, the model's default reasoning effort,
-`store=False`, `truncation="disabled"`), and the baseline sends the same request with the `openai` SDK
-(`models.py`). Other Azure models (GPT-4.1) go through chat completions with temperature 0 in both arms.
-`--max-output-tokens` (default 32,000) and `--llm-timeout` (default 600 s) apply to both.
+Every model call of both arms goes to the same model (`--model`): GPT-6 Astra by default, on its own Azure resource
+(`BASEJUMP_AZURE_ASTRA_MODEL_ENDPOINT`, `_KEY`, `_DEPLOY_NAME` in `.env`). The harness's large model is an
+`AzureModelInfo` with `model_name=GPT6_ASTRA` on that resource, so `AICatalog.get_azure_llm` builds
+`ReasoningOpenAIResponses` (the Responses API on the resource's `/openai/v1/` endpoint); the small and embedding models
+stay as in `.env`. The baseline sends the same request with the `openai` SDK (`models.py`): the deployment name as the
+model, the system prompt as a `developer` message, `max_output_tokens`, `store=False`, `truncation="disabled"`,
+`tools=[]` and null `include`, `instructions`, `metadata`, `previous_response_id` and `user`; no temperature, top_p or
+reasoning setting (`ReasoningOpenAIResponses` removes the first two and llama-index sends no reasoning effort for this
+model, so both arms use the model's default effort). `--max-output-tokens` (default 32,000), `--llm-timeout` (default
+600 s) and 3 retries apply to both. `--model gpt-4.1` (chat completions, temperature 0, on the `.env` large model
+resource) is only accepted with `--plumbing`, which labels the run as a plumbing run.
 
 ## Data
 
@@ -88,9 +94,13 @@ The task data, the evaluation suite and the data venv are set up in `data/spider
 From the repo root:
 
 ```bash
+# Optional: build every task's preparation, Postgres mirror and Basejump index first (no model calls; resumable),
+# logged to data/spider2_dbt/runs/prepare_only.jsonl
+.venv/bin/python -m benchmarks.spider2_dbt.run_benchmark --prepare-only --arm both --concurrency 4
+
 # Full run, one arm at a time (or --arm both)
-.venv/bin/python -m benchmarks.spider2_dbt.run_benchmark --arm harness --run-name astra-full --concurrency 4
-.venv/bin/python -m benchmarks.spider2_dbt.run_benchmark --arm baseline --run-name astra-full --concurrency 4
+.venv/bin/python -m benchmarks.spider2_dbt.run_benchmark --arm harness --run-name astra-full
+.venv/bin/python -m benchmarks.spider2_dbt.run_benchmark --arm baseline --run-name astra-full
 
 # Score a run (both arms in it), adding the official evaluate.py
 .venv/bin/python -m benchmarks.spider2_dbt.run_benchmark --score-only data/spider2_dbt/runs/astra-full.jsonl --official
@@ -111,10 +121,12 @@ missing model was produced, the LLM calls and tokens (input, output, cached and 
 model, and embedding tokens for the harness), the harness's tool-call summary, the context pack's size (baseline),
 preparation and solving time, any exception, and after scoring the evaluator's verdict. Prompts, answers, dbt logs and
 the harness's tool trace of every round are in `data/spider2_dbt/work/<run>/<arm>/<task>.rounds/`. Scores are in
-`<run-name>.scores.json`, run settings in `<run-name>.meta.json`.
+`<run-name>.scores.json`, run settings in `<run-name>.meta.json`, and the model API requests of each invocation by
+endpoint and HTTP status (429: rate limited; retries included) in `<run-name>.http.jsonl`.
 
-Other flags: `--limit N`, `--concurrency N` (task/arm pairs in parallel; each has its own work folder and DuckDB file,
-the harness its own Postgres database), `--max-rounds`, `--max-tool-calls`, `--context-budget`, `--mirror-row-cap`,
+Other flags: `--limit N`, `--concurrency N` (task/arm pairs in parallel, default 6, which ran without a single 429 in
+the Astra plumbing run; each pair has its own work folder and DuckDB file, the harness its own Postgres database;
+lower it if `<run-name>.http.jsonl` shows 429s), `--max-rounds`, `--max-tool-calls`, `--context-budget`, `--mirror-row-cap`,
 `--no-score`. Delete `data/spider2_dbt/prep/<task>/` to rebuild a task's preparation.
 
 ## Patches to basejump-core
@@ -162,8 +174,10 @@ Where the setup departs from the official Spider2-dbt agent setting:
 
 Scoring and data:
 
-- Four tasks have no gold (airbnb002, biketheft001, gitcoin001, google_ads001); chinook001's gold lacks the evaluated
-  tables and f1001's gold does not match itself, so 62 tasks can be scored (see `reference.json`). Three tasks name a
+- Four tasks have no gold (airbnb002, biketheft001, gitcoin001, google_ads001) and chinook001's gold lacks the
+  evaluated tables. f1001's gold scored 0, 1 and 1 against itself in three runs of the evaluator, so even a perfect
+  answer passes only sometimes; it is left out of the scorable set (`scoring.UNSTABLE_GOLD`). That leaves 62 scorable
+  tasks (see `reference.json`). Three tasks name a
   gold file that does not exist; the scorer and the aliased gold folder use the one file in their gold folder.
 - Nine tasks already pass with the untouched starting database.
 - playbook002's gold sums the linear attribution columns although its yml describes forty-twenty-forty attribution.

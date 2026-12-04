@@ -34,19 +34,33 @@ class ModelConfig:
     max_output_tokens: int
     timeout: float
     max_retries: int = 3
+    # Which .env keys hold the endpoint and key: BASEJUMP_AZURE_<resource>_MODEL_ENDPOINT / _KEY. Only the name is kept
+    # here (the config is written to the run's meta file), the values are read when a client is built
+    resource: str = "LARGE"
 
     @property
     def responses_api(self) -> bool:
         return self.model == GPT6_ASTRA
 
+    @property
+    def endpoint(self) -> str:
+        return ENV.get(f"BASEJUMP_AZURE_{self.resource}_MODEL_ENDPOINT") or ""
+
+    @property
+    def api_key(self) -> str:
+        return ENV.get(f"BASEJUMP_AZURE_{self.resource}_MODEL_KEY") or ""
+
     def label(self) -> str:
         return f"{self.model} (deployment {self.deployment}, {'Responses' if self.responses_api else 'chat'} API)"
 
 
+def resource_for(model: str) -> str:
+    """GPT-6 Astra is on its own Azure resource (BASEJUMP_AZURE_ASTRA_MODEL_*); other models on the large model's."""
+    return "ASTRA" if model == GPT6_ASTRA else "LARGE"
+
+
 def default_deployment(model: str) -> str:
-    if model == GPT6_ASTRA:
-        return GPT6_ASTRA
-    return ENV.get("BASEJUMP_AZURE_LARGE_MODEL_DEPLOY_NAME") or model
+    return ENV.get(f"BASEJUMP_AZURE_{resource_for(model)}_MODEL_DEPLOY_NAME") or model
 
 
 def usage_dict(usage, model: Optional[str], seconds: float) -> dict:
@@ -85,8 +99,8 @@ class DirectModel:
     calls: list[dict] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        endpoint = ENV["BASEJUMP_AZURE_LARGE_MODEL_ENDPOINT"] or ""
-        key = ENV["BASEJUMP_AZURE_LARGE_MODEL_KEY"]
+        endpoint = self.config.endpoint
+        key = self.config.api_key
         self._client: AsyncOpenAI | AsyncAzureOpenAI
         if self.config.responses_api:
             self._client = AsyncOpenAI(
