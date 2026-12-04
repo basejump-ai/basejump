@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from basejump.core.common.config.logconfig import set_logging
 from basejump.core.database.result import store
+from basejump.core.models import enums
 from basejump.core.models import schemas as sch
 from basejump.core.service.agents.tools.base import BaseTool
 from basejump.core.service.agents.tools.sql import retriever, runner
@@ -25,6 +26,7 @@ class SQLTool(BaseTool):
         query_result: sch.MessageQueryResult,
         select_sample_values: bool = False,
         use_docs: bool = False,
+        sql_checks: enums.SQLChecks = enums.SQLChecks.FULL,
     ):
         # Set variables
         self.db = db
@@ -56,6 +58,7 @@ class SQLTool(BaseTool):
             chat_metadata=chat_metadata,
             query_result=self.query_result,
             use_docs=use_docs,
+            sql_checks=sql_checks,
         )
 
     async def get_tools(self):

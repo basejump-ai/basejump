@@ -59,6 +59,7 @@ class DataChatAgent(ChatAgent):
         verbose: bool = False,
         use_docs_tool: bool = False,
         use_sql_examples: bool = True,
+        sql_checks: enums.SQLChecks = enums.SQLChecks.FULL,
     ):
         if memory and chat_history:
             logger.warning(
@@ -89,6 +90,7 @@ will be ignored; using memory's chat history instead."""
         self.select_sample_values = select_sample_values
         self.use_semantic_cache = use_semantic_cache
         self.use_sql_examples = use_sql_examples
+        self.sql_checks = sql_checks
         self.conn_id = conn_id
         self.use_docs_tool = use_docs_tool
         if self.verbose:
@@ -151,6 +153,7 @@ will be ignored; using memory's chat history instead."""
                 chat_metadata=self.chat_metadata,
                 query_result=self.memory.query_result,
                 use_docs=self.use_docs_tool,
+                sql_checks=self.sql_checks,
             )
             tools += await self._sql_tool.get_tools()
             if sql_tool_context.db_id in dbt_code_db_ids:
