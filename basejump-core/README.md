@@ -60,9 +60,15 @@ needed again when the dbt project changes. For a database that is already indexe
 stores new artifacts and updates the stored tables without overwriting edits made in Basejump since; reindex
 afterwards. To inspect tables without storing anything, pass `dbt_project=project` to `TableManager`.
 
-For a database whose metadata source is dbt, the agent also gets a tool that reads a table's dbt code (the compiled
-and the Jinja SQL, file path, materialization and upstream tables). It only answers for tables the connection can
-query, but the code is shown as dbt has it, so it can name upstream tables and columns the connection can't query.
+For a database whose metadata source is dbt, the agent also gets two tools on the stored dbt code. One reads a
+table's dbt code (the compiled and the Jinja SQL, file path, materialization and upstream tables). The other searches
+the code of every model at once, like grep: it returns the matching lines with line numbers and context, grouped by
+model with the table to read it whole, so the agent can find where a column, expression or convention appears across
+models without reading each one. It searches the code as written by default and the compiled SQL on request (where
+macros and ephemeral models are expanded), takes plain text or a regular expression, and its reply is capped in lines,
+models and characters. Macros and ephemeral models are not stored on their own, so the code as written doesn't show
+them. Both tools only read the code of tables the connection can query, but the code is shown as dbt has it, so it
+can name upstream tables and columns the connection can't query.
 Manifests with schema v12 (dbt 1.8 and later) are supported.
 
 ### Try Basejump Cloud

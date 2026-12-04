@@ -1,5 +1,6 @@
-"""An agent tool that reads the dbt code behind a table of a database whose metadata source is dbt"""
+"""The agent tools that read and search the dbt code behind the tables of a database whose metadata source is dbt"""
 
+import asyncio
 import json
 from collections import defaultdict
 from typing import Iterable, Optional
@@ -17,6 +18,7 @@ from basejump.core.database.manager import TableManager
 from basejump.core.models import constants, enums, errors
 from basejump.core.models import schemas as sch
 from basejump.core.service.agents.message import ChatMessageHandler
+from basejump.core.service.agents.tools import dbt_search
 from basejump.core.service.agents.tools.base import BaseTool, describe_tool
 
 logger = set_logging(handler_option="stream", name=__name__)
@@ -32,12 +34,23 @@ MAX_UPSTREAM_LISTED = 25
 
 # Followed by the connection's description (describe_tool), so it is kept short enough to leave that room
 TOOL_DESCRIPTION = """\
-Returns the dbt code that builds a table: the compiled SQL when available, the dbt SQL as written, its file, \
-materialization and upstream tables. Call it again with an upstream table to step upstream. The code can name \
-tables that you can't query: only query the tables in the table information. Use it when the table and column \
-descriptions don't say how the data was produced: how a column is derived, which filters, joins or deduplication \
-decide the rows, what a coded value means, or which of two similar tables to use. Don't use it to find tables or \
-columns. Pass the table name as the table information shows it, preferably schema.table."""
+Returns the dbt code that builds a table: the compiled SQL if any and the SQL as written, its file, \
+materialization and upstream tables. Call it with an upstream table to step upstream. The code can name \
+tables that you can't query: only query the tables in the table information. Use it when the descriptions don't \
+say how the data was produced: how a column is derived, which filters, joins or deduplication decide the rows, \
+what a coded value means, or which of two similar tables to use. Don't use it to find tables or columns; to search \
+code across models use {search_tool}. Pass the table name as the table information shows it, as schema.table."""
+SEARCH_TOOL_DESCRIPTION = f"""\
+Searches the dbt code of the models you can query like grep: returns matching lines with line numbers and \
+context, grouped by model. Use it to find where a column, expression, filter value, macro call or convention \
+appears across models, or sibling models to imitate. To read one known model whole use {{dbt_code_tool}}; to find \
+tables use the table tools. pattern is plain text, case-insensitive; regex=true makes it a regular expression \
+(matched per line), case_sensitive=true matches case. compiled=true searches the compiled SQL (macros and ephemeral \
+models expanded) instead of the code as written. Filters: path_prefix (start of the file path), model_name (part of \
+the name). context_lines: lines around each match (default {dbt_search.DEFAULT_CONTEXT_LINES}, max \
+{dbt_search.MAX_CONTEXT_LINES})."""
+# Where the search reply sends the LLM when it is cut
+NARROW_HINT = "Narrow the search with a more specific pattern, path_prefix or model_name."
 
 
 def cut_meta(meta_json: str, max_chars: int = MAX_META_CHARS) -> str:
@@ -110,18 +123,40 @@ class DbtCodeTool(BaseTool):
         return constants.get_dbt_code_tool_nm(conn_id=self.conn_id)
 
     @property
-    def tool_description(self) -> str:
-        return describe_tool(TOOL_DESCRIPTION, data_source_desc=self.conn_params.data_source_desc)
+    def search_tool_name(self) -> str:
+        return constants.get_search_dbt_code_tool_nm(conn_id=self.conn_id)
 
-    def get_tool(self) -> FunctionTool:
-        func = self.get_dbt_code
-        if func.__name__ not in self.tool_name:
-            raise errors.InvariantViolation(f"Tool name {self.tool_name} should contain {func.__name__}")
-        tool_metadata = create_tool_metadata(fn=func, name=self.tool_name, description=self.tool_description)
+    @property
+    def tool_description(self) -> str:
+        return describe_tool(
+            TOOL_DESCRIPTION.format(search_tool=self.search_tool_name),
+            data_source_desc=self.conn_params.data_source_desc,
+        )
+
+    @property
+    def search_tool_description(self) -> str:
+        return describe_tool(
+            SEARCH_TOOL_DESCRIPTION.format(dbt_code_tool=self.tool_name),
+            data_source_desc=self.conn_params.data_source_desc,
+        )
+
+    @staticmethod
+    def make_tool(func, name: str, description: str) -> FunctionTool:
+        if func.__name__ not in name:
+            raise errors.InvariantViolation(f"Tool name {name} should contain {func.__name__}")
+        tool_metadata = create_tool_metadata(fn=func, name=name, description=description)
         return FunctionTool.from_defaults(fn=func, async_fn=func, tool_metadata=tool_metadata)
 
+    def get_tool(self) -> FunctionTool:
+        return self.make_tool(func=self.get_dbt_code, name=self.tool_name, description=self.tool_description)
+
+    def get_search_tool(self) -> FunctionTool:
+        return self.make_tool(
+            func=self.search_dbt_code, name=self.search_tool_name, description=self.search_tool_description
+        )
+
     async def get_tools(self) -> list[FunctionTool]:
-        return [self.get_tool()]
+        return [self.get_tool(), self.get_search_tool()]
 
     async def get_permitted_tables(self) -> PermittedTables:
         """The tables this connection may query, by their rendered schema.table name.
@@ -289,8 +324,7 @@ class DbtCodeTool(BaseTool):
             return f"dbt doesn't build or describe the table {permitted_name}, so there is no dbt code for it."
         return await self.format_relation(relation=relation, table_name=permitted_name, permitted=permitted)
 
-    async def get_dbt_code(self, table_name: str) -> str:
-        """Read the dbt code that builds a table."""
+    async def send_thought(self, content: str) -> None:
         handler = ChatMessageHandler(
             prompt_metadata=self.prompt_metadata,
             chat_metadata=self.chat_metadata,
@@ -299,10 +333,14 @@ class DbtCodeTool(BaseTool):
         await handler.create_message(
             db=self.db,
             role=sch.MessageRole.ASSISTANT,
-            content=f"Reading the dbt code for {table_name}...",
+            content=content,
             msg_type=enums.MessageType.THOUGHT,
         )
         await handler.send_api_message()
+
+    async def get_dbt_code(self, table_name: str) -> str:
+        """Read the dbt code that builds a table."""
+        await self.send_thought(f"Reading the dbt code for {table_name}...")
         try:
             reply = await self.read_dbt_code(table_name=table_name)
             # Closes the transaction so the connection isn't left idle in transaction
@@ -312,8 +350,178 @@ class DbtCodeTool(BaseTool):
             # The chat goes on without the code. The rollback closes the transaction, which the database would
             # otherwise refuse further statements in
             logger.error(f"Error reading the dbt code for {table_name} with connection {self.conn_id}: {e}")
-            try:
-                await self.db.rollback()
-            except Exception as rollback_error:
-                logger.error("Error rolling back after failing to read dbt code: %s", rollback_error)
+            await self.rollback_after_error()
             return f"The dbt code for {table_name} couldn't be read because of an internal error. Continue without it."
+
+    async def rollback_after_error(self) -> None:
+        try:
+            await self.db.rollback()
+        except Exception as rollback_error:
+            logger.error("Error rolling back after failing to read dbt code: %s", rollback_error)
+
+    async def searchable_models(
+        self,
+        permitted: PermittedTables,
+        compiled: bool,
+        path_prefix: Optional[str],
+        model_name: Optional[str],
+    ) -> tuple[list[dbt_search.SearchableModel], int]:
+        """The code the search may read, and how many relations the filters leave before those without code are
+        dropped.
+
+        A relation is searched only when it is the one get_dbt_code returns for a table the connection may query,
+        so the code of any other relation is never read, let alone matched or counted.
+        """
+        project = await crud_dbt.get_dbt_project(db=self.db, db_id=self.db_id)
+        if project is None:
+            return [], 0
+        chosen: dict[str, tuple[DbtRelation, str]] = {}
+        for permitted_name in sorted(permitted.names):
+            schema_name = db_utils.get_table_schema(permitted_name)
+            if not schema_name:
+                continue
+            relation = project.find_relation(
+                schema=schema_name,
+                identifier=db_utils.get_table_name(permitted_name),
+                database=self.conn_params.database_name,
+                database_type=self.conn_params.database_type,
+            )
+            if relation is not None and relation.unique_id not in chosen:
+                chosen[relation.unique_id] = (relation, permitted_name)
+        prefix = (path_prefix or "").strip().lstrip("./").casefold()
+        name_part = (model_name or "").strip().casefold()
+        in_scope = [
+            (relation, permitted_name)
+            for relation, permitted_name in chosen.values()
+            if (relation.original_file_path or "").casefold().startswith(prefix)
+            # The model's name, or the table's, since the LLM may know the model by its table
+            and (name_part in relation.name.casefold() or name_part in permitted_name.casefold())
+        ]
+        code = await crud_dbt.get_dbt_code_by_ids(
+            db=self.db,
+            db_id=self.db_id,
+            unique_ids=[relation.unique_id for relation, _ in in_scope],
+            compiled=compiled,
+        )
+        models = [
+            dbt_search.SearchableModel(
+                name=relation.name,
+                table_name=permitted_name,
+                code=code[relation.unique_id],
+                file_path=relation.original_file_path,
+                resource_type=relation.resource_type,
+            )
+            for relation, permitted_name in in_scope
+            if relation.unique_id in code
+        ]
+        models.sort(key=lambda model: (model.file_path or "", model.name, model.table_name))
+        return models, len(in_scope)
+
+    async def run_search(
+        self,
+        pattern: str,
+        regex: bool,
+        case_sensitive: bool,
+        compiled: bool,
+        path_prefix: Optional[str],
+        model_name: Optional[str],
+        context_lines: int,
+    ) -> str:
+        """The reply for a search: the matching lines, or why there are none."""
+        pattern = str(pattern) if pattern is not None else ""
+        try:
+            compiled_pattern = dbt_search.compile_pattern(pattern, is_regex=regex, case_sensitive=case_sensitive)
+        except dbt_search.PatternError as e:
+            return str(e)
+        try:
+            context_lines = int(context_lines)
+        except (TypeError, ValueError):
+            context_lines = dbt_search.DEFAULT_CONTEXT_LINES
+        context_lines = min(max(context_lines, 0), dbt_search.MAX_CONTEXT_LINES)
+        code_kind = "compiled SQL" if compiled else "dbt code as written"
+        permitted = await self.get_permitted_tables()
+        models, in_scope = await self.searchable_models(
+            permitted=permitted, compiled=compiled, path_prefix=path_prefix, model_name=model_name
+        )
+        filters = []
+        if path_prefix and path_prefix.strip():
+            filters.append(f"a file path starting with {path_prefix.strip()!r}")
+        if model_name and model_name.strip():
+            filters.append(f"a name containing {model_name.strip()!r}")
+        filter_text = f" with {' and '.join(filters)}" if filters else ""
+        if not models:
+            if filters and not in_scope:
+                return (
+                    f"No model you can query has {' and '.join(filters)}, so nothing was searched. Check path_prefix "
+                    "and model_name, or leave them out."
+                )
+            other = "compiled=false" if compiled else "compiled=true"
+            return f"No model you can query{filter_text} has {code_kind} stored. Try {other}."
+        # Matching runs in a thread, so the chats this worker serves go on while it runs
+        outcome = await asyncio.to_thread(dbt_search.search_models, models, compiled_pattern)
+        search = dbt_search.describe_search(
+            pattern, is_regex=regex, case_sensitive=case_sensitive, compiled_code=compiled
+        )
+        notes = []
+        if outcome.timed_out:
+            notes.append(
+                f"The search stopped after {dbt_search.SEARCH_TIME_LIMIT_SECONDS:g} seconds, with {outcome.searched} "
+                f"of the {len(models)} models searched. Use a simpler or more specific pattern, or narrow the "
+                "search with path_prefix or model_name. Plain text with regex=false is the fastest."
+            )
+        if not outcome.found:
+            if outcome.timed_out:
+                return "\n".join(notes)
+            broaden = ["a shorter or more general pattern"]
+            if filters:
+                broaden.append("leaving out path_prefix and model_name")
+            if not compiled:
+                broaden.append("compiled=true, which also searches expanded macros and ephemeral models")
+            if not regex and any(token in pattern for token in ("\\", ".*", ".+", "|", "[", "^", "$")):
+                broaden.append("regex=true if the pattern is a regular expression")
+            if case_sensitive:
+                broaden.append("case_sensitive=false")
+            return (
+                f"Nothing matched: no line of the {len(models)} model(s) you can query{filter_text} has the {search}. "
+                f"To broaden, try {'; or '.join(broaden)}. If a broader search finds nothing either, the code doesn't "
+                "have it: go on without it."
+            )
+        reply = dbt_search.format_results(
+            outcome=outcome,
+            search=f"the {search}",
+            scope=filter_text,
+            context_lines=context_lines,
+            dbt_code_tool=self.tool_name,
+            narrow_hint=NARROW_HINT,
+        )
+        return "\n".join(notes + [reply])
+
+    async def search_dbt_code(
+        self,
+        pattern: str,
+        regex: bool = False,
+        case_sensitive: bool = False,
+        compiled: bool = False,
+        path_prefix: Optional[str] = None,
+        model_name: Optional[str] = None,
+        context_lines: int = dbt_search.DEFAULT_CONTEXT_LINES,
+    ) -> str:
+        """Search the dbt code of the models for a text or regular expression, line by line."""
+        await self.send_thought(f"Searching the dbt code for {pattern}...")
+        try:
+            reply = await self.run_search(
+                pattern=pattern,
+                regex=regex,
+                case_sensitive=case_sensitive,
+                compiled=compiled,
+                path_prefix=path_prefix,
+                model_name=model_name,
+                context_lines=context_lines,
+            )
+            # Closes the transaction so the connection isn't left idle in transaction
+            await self.db.commit()
+            return reply
+        except Exception as e:
+            logger.error(f"Error searching the dbt code with connection {self.conn_id}: {e}")
+            await self.rollback_after_error()
+            return "The dbt code couldn't be searched because of an internal error. Continue without it."

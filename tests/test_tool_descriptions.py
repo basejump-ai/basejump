@@ -76,7 +76,8 @@ def test_a_tool_text_over_the_limit_raises():
 
 
 def test_the_dbt_tool_text_leaves_room_for_a_connection_description():
-    room = MAX_TOOL_DESCRIPTION_CHARS - len(DBT_TOOL_DESCRIPTION + DATA_SOURCE_DESCRIPTION_INTRO)
+    dbt_text = DBT_TOOL_DESCRIPTION.format(search_tool="search_dbt_code_1234567890")
+    room = MAX_TOOL_DESCRIPTION_CHARS - len(dbt_text + DATA_SOURCE_DESCRIPTION_INTRO)
     assert room >= 300
 
 
