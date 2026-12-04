@@ -7,11 +7,15 @@ from datetime import datetime, timedelta
 from typing import Optional, Sequence
 from zoneinfo import ZoneInfo
 
-from llama_index.core.base.llms.types import ChatMessage
+import openai
+import redis
+from botocore.exceptions import BotoCoreError, ClientError
+from llama_index.core.base.llms.types import ChatMessage, MessageRole
 from llama_index.core.callbacks import CallbackManager
 from llama_index.core.memory import VectorMemory
 from llama_index.core.vector_stores.types import BasePydanticVectorStore
 from redis.asyncio import Redis as RedisAsync
+from redisvl.exceptions import RedisVLException
 from sqlalchemy import Row, case, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,6 +29,17 @@ from basejump.core.models.ai.catalog import AICatalog
 from basejump.core.models.ai.token_price import get_token_count_obj
 
 logger = set_logging(handler_option="stream", name=__name__)
+
+# Errors from the embedding model (Azure OpenAI or Bedrock) or the Redis vector store while a chat message is written
+# to vector memory. Vector memory only lets later turns recall earlier messages, so index_chat_history logs one of
+# these and leaves the message out instead of failing the chat. Any other error still fails the chat.
+VECTOR_MEMORY_ERRORS: tuple[type[Exception], ...] = (
+    openai.APIError,
+    BotoCoreError,
+    ClientError,
+    redis.exceptions.RedisError,
+    RedisVLException,
+)
 
 
 async def get_chat(
@@ -290,7 +305,20 @@ async def index_chat_history(
     vector_store: BasePydanticVectorStore,
     embedding_model_info: sch.EmbeddingModelInfo,
     verbose: bool = False,
-) -> None:
+) -> set[str]:
+    """Add the chat's messages to vector memory, which later turns search for earlier messages.
+
+    VectorMemory joins a user message and the messages after it, up to the next user message, into one node keyed by
+    the user message's uuid, and embeds the joined text whole each time a message is added. Nothing chunks or
+    truncates it, and the embedding model limits its input (8,192 tokens for OpenAI's text-embedding-3 models), so a
+    long prompt or answer can be refused. A message whose embedding or write fails with one of VECTOR_MEMORY_ERRORS
+    is logged and left out of vector memory; the other messages are still indexed, and the messages before it in its
+    node are put back. A failed message is not tried again on later turns. It stays in the database chat history.
+
+    Returns
+    -------
+    The uuids of the messages that are not in vector memory.
+    """
     chat = await get_chat_from_id(db=db, chat_id=chat_id)
     if not chat:
         raise errors.NotFoundError(f"Chat not found for chat_id {chat_id}")
@@ -319,6 +347,10 @@ async def index_chat_history(
     if verbose:
         logger.debug("Using the following chat_uuid %s", chat_uuid)
         logger.debug("Indexing the following chat history: %s", chat_history)
+    not_indexed: set[str] = set()
+    # The messages whose text is in the node being built, and whether that node is in the vector store
+    node_msg_uuids: list[str] = []
+    node_in_store = False
     for chat_msg in chat_history:
         idx_msg = copy.deepcopy(chat_msg)
         idx_msg.content = add_message_context(
@@ -328,16 +360,59 @@ async def index_chat_history(
             result_uuid=idx_msg.result_uuid,
             visual_json=idx_msg.visual_json,
         )
-        # TODO: Update the exclude LLM and exclude embed for chat and client UUIDs
-        await vector_memory.async_put(
-            ChatMessage(content=idx_msg.content, timestamp=idx_msg.timestamp, role=idx_msg.role),
-            {
-                "chat_uuid": str(chat_uuid),
-                "client_uuid": str(client_uuid),
-                "vector_type": enums.VectorSourceType.CHAT.value,
-            },
-            str(idx_msg.msg_uuid),
-        )
+        msg_uuid = str(idx_msg.msg_uuid)
+        message = ChatMessage(content=idx_msg.content, timestamp=idx_msg.timestamp, role=idx_msg.role)
+        # The same test VectorMemory uses to start a new node
+        starts_node = not vector_memory.batch_by_user_message or message.role in [MessageRole.USER, MessageRole.SYSTEM]
+        previous_node = None if starts_node else vector_memory.cur_batch_textnode.model_copy(deep=True)
+        # NOTE: The message is embedded whole, together with the messages before it in its node. A message over the
+        # embedding model's input limit (8,192 tokens for OpenAI's text-embedding-3 models) is refused and is not
+        # indexed until chunking or truncation is added.
+        try:
+            # TODO: Update the exclude LLM and exclude embed for chat and client UUIDs
+            await vector_memory.async_put(
+                message,
+                {
+                    "chat_uuid": str(chat_uuid),
+                    "client_uuid": str(client_uuid),
+                    "vector_type": enums.VectorSourceType.CHAT.value,
+                },
+                msg_uuid,
+            )
+        except VECTOR_MEMORY_ERRORS as e:
+            # NOTE: The logger takes a single argument
+            logger.error(
+                f"Chat message {msg_uuid} of chat {chat_uuid} was not indexed into vector memory and is kept only in "
+                "the database chat history: %s",
+                repr(e),
+            )
+            not_indexed.add(msg_uuid)
+            if starts_node:
+                # The node keeps this message's text, so a later message of the node may still index it
+                node_msg_uuids = [msg_uuid]
+                node_in_store = False
+                continue
+            # VectorMemory deletes the node before writing it again with the message added, so the messages before
+            # this one are put back without it
+            if previous_node is None:
+                raise errors.InvariantViolation("A message that adds to a node needs the node it adds to")
+            vector_memory.cur_batch_textnode = previous_node
+            if node_in_store:
+                try:
+                    await vector_memory.vector_index.ainsert_nodes([copy.deepcopy(previous_node)])
+                except VECTOR_MEMORY_ERRORS as restore_error:
+                    logger.error(
+                        f"Chat messages {', '.join(node_msg_uuids)} of chat {chat_uuid} were removed from vector "
+                        "memory and could not be put back: %s",
+                        repr(restore_error),
+                    )
+                    not_indexed.update(node_msg_uuids)
+                    node_in_store = False
+            continue
+        node_msg_uuids = [msg_uuid] if starts_node else node_msg_uuids + [msg_uuid]
+        node_in_store = True
+        not_indexed.difference_update(node_msg_uuids)
+    return not_indexed
 
 
 async def get_initial_prompt_for_result(db: AsyncSession, result_uuid: uuid.UUID):
