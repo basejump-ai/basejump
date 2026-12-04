@@ -266,3 +266,45 @@ Scoring and data:
   its source tables.
 - `run_sql` in the harness checks queries with sql-ground (`--harness-checks sql_ground` or `full`); until the ORDER BY
   fix is released, it rejects some ORDER BY clauses on joined columns.
+
+## Lenient pass, partial credit and verification checks
+
+The official score stays the headline. `lenient.py` adds two scores computed from a finished run's submissions, and
+`dbt_checks.py` measures what a verification step could have caught. Both run in the data venv (they re-execute
+themselves there), read the run's submissions and work folders read-only and do every rebuild in a scratch copy under
+`data/spider2_dbt/lenient/scratch/`.
+
+```bash
+# Lenient pass and partial credit for every arm of a run: <run>.lenient.json beside the run file,
+# data/spider2_dbt/lenient/<run>.report.txt; --no-clock, --no-null-zero, --no-surrogate-keys switch a relaxation off
+.venv/bin/python -m benchmarks.spider2_dbt.lenient data/spider2_dbt/runs/astra-full-v2.jsonl
+
+# dbt tests on the solver's models and two query self-checks: data/spider2_dbt/lenient/<run>.dbt_checks.json
+.venv/bin/python -m benchmarks.spider2_dbt.dbt_checks data/spider2_dbt/runs/astra-full-v2.jsonl
+```
+
+- **Official matching, per column.** `lenient.py` re-implements the evaluator's `duckdb_match` column by column (same
+  `SELECT *`, same transposition, sort key and 0.01 tolerance) and reports any task where it disagrees with the run's
+  verdict.
+- **Lenient pass**: the official matching with three relaxations, each switchable, and per extra pass the minimal
+  set of relaxations it needed:
+  - `clock`: the solver's final work folder is rebuilt (`dbt run`) with DuckDB's clock frozen at the gold's build date
+    by `frozen_dbt.py` (temporary macros that shadow `current_date`, `now()`, `current_timestamp`, `today()` and the
+    rest on every cursor dbt-duckdb opens, `run_query` included), and the rebuilt database is scored instead of the
+    submission. The as-of dates and how each was derived are in `lenient_clock.tsv`; `clock_calibrate.py` derives
+    them by rebuilding the shipped project (no solver code) at every date of a window and keeping the dates on which
+    every clock-dependent table matches the gold, which on the start-pass tasks is also the check that the frozen
+    clock reproduces the gold's tables. A `clip` method (cut the produced rows at the gold's last date) exists for a
+    task whose rebuild is not reliable.
+  - `null_zero`: NULL and 0 are the same value when both columns are numeric.
+  - `surrogate_keys`: the gold columns with decision `skip` in `lenient_keys.tsv` (written by `surrogate_keys.py`:
+    hash or UUID ids that occur nowhere in the starting database's source tables and whose yml description gives no
+    recipe) are not compared.
+- **Partial credit**: per task the share of evaluated gold columns some produced column matches (official matching on
+  the submission); a missing table, or a table whose row count differs, counts all its columns unmatched. Row-count
+  mismatches are listed apart, with the share over the equal-row-count tables only. Means over the 68 tasks, the
+  scorable tasks and the tasks outside the start-pass set, and the distribution (0%, 1-49%, 50-89%, 90-99%, 100%).
+- **dbt_checks.py**: `dbt test --select <the models the solver wrote>` on a scratch copy of the final state, and two
+  self-checks an agent with query access could run: a model's row count against the table its yml description gives
+  as its grain ("one row per X"), and columns that are NULL on every row. Each is set against the official verdict:
+  hits on failed tasks, false alarms on passed ones, and which test types fire.
