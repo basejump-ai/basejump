@@ -76,7 +76,7 @@ Queries you run with run_sql must not use ORDER BY (the SQL checker wrongly reje
 
 
 def system_prompt(arm: str, order_by_hint: bool = False) -> str:
-    if arm == "baseline":
+    if arm in ("baseline", "sqlground"):  # the sqlground arm is the baseline plus a check: same prompt
         return SYSTEM_COMMON + "\n" + SYSTEM_BASELINE
     return SYSTEM_COMMON + "\n" + SYSTEM_HARNESS + (ORDER_BY_HINT if order_by_hint else "")
 
@@ -241,10 +241,13 @@ def context_pack(record: dict, project: Path, budget: int) -> tuple[str, dict]:
     return header + "\n\n" + "\n\n".join(kept), {"tokens": used, "truncated": bool(left_out), "left_out": left_out}
 
 
-def feedback(round_summary: dict, missing: list[str], written: list[str], rejected: list[str], limit: int) -> str:
+def feedback(
+    round_summary: dict, missing: list[str], written: list[str], rejected: list[str], limit: int, extra: str = ""
+) -> str:
     """What the solver is told after a round: the failing models' errors (trimmed) and the missing models not built.
 
-    The same text, built the same way, for both arms.
+    The same text, built the same way, for every arm. `extra` (the sqlground arm's sql-ground findings, capped
+    separately) is added after the dbt result.
     """
     lines = []
     if not written:
@@ -275,6 +278,7 @@ def feedback(round_summary: dict, missing: list[str], written: list[str], reject
     return (
         "The runner wrote your files and ran `dbt run` on DuckDB. Result:\n"
         + text
+        + (f"\n\n{extra}" if extra else "")
         + "\n\nFix the problems and answer again with the complete files to create or change, in the same format."
     )
 

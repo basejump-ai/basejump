@@ -8,6 +8,10 @@ and the official evaluator compares chosen tables of the resulting `.duckdb` wit
 Everything except who writes the SQL is the same for both arms: the preparation, the task brief, the answer format,
 the outer loop, the dbt runs, the feedback and the scoring.
 
+A third arm, `sqlground`, asks what the [sql-ground](https://github.com/basejump-ai/sql-ground) package alone adds to
+the bare model: it is the baseline plus a sql-ground check of the solver's compiled SQL after each round, with no
+basejump-core (see [The sqlground arm](#the-sqlground-arm)).
+
 ## How a task is run
 
 1. **Preparation**, shared and cached in `data/spider2_dbt/prep/<task>/` (see `prepare.py`):
@@ -44,6 +48,8 @@ the outer loop, the dbt runs, the feedback and the scoring.
      Otherwise it sends the failing models' errors and the missing models not built (`prompts.feedback`, capped at
      `--feedback-chars`) as the next user turn, in the same conversation (harness: chat history; baseline: the
      previous messages plus the feedback).
+   - sqlground: the baseline's round exactly (same call, prompt, context pack and rounds), then the sql-ground
+     check below; its findings are added to the round's feedback and a round with findings is not finished.
 4. **Submission and scoring**: the work folder's `.duckdb`, whatever its state, is copied to
    `data/spider2_dbt/submissions/<run>/<arm>/<task>/`. `score_tasks.py` scores it with the evaluator's own
    `duckdb_match` (in the data venv), and `--official` also runs `evaluate.py` on the submission folder.
@@ -99,11 +105,12 @@ From the repo root:
 # logged to data/spider2_dbt/runs/prepare_only.jsonl
 .venv/bin/python -m benchmarks.spider2_dbt.run_benchmark --prepare-only --arm both --concurrency 4
 
-# Full run, one arm at a time (or --arm both)
+# Full run, one arm at a time (or --arm both for harness and baseline, --arm all for the three arms)
 .venv/bin/python -m benchmarks.spider2_dbt.run_benchmark --arm harness --run-name astra-full
 .venv/bin/python -m benchmarks.spider2_dbt.run_benchmark --arm baseline --run-name astra-full
+.venv/bin/python -m benchmarks.spider2_dbt.run_benchmark --arm sqlground --run-name astra-full-sqlground
 
-# Score a run (both arms in it), adding the official evaluate.py
+# Score a run (every arm in it), adding the official evaluate.py
 .venv/bin/python -m benchmarks.spider2_dbt.run_benchmark --score-only data/spider2_dbt/runs/astra-full.jsonl --official
 
 # A subset with another model, labeled as a plumbing run
@@ -129,6 +136,59 @@ Other flags: `--limit N`, `--concurrency N` (task/arm pairs in parallel, default
 the Astra plumbing run; each pair has its own work folder and DuckDB file, the harness its own Postgres database;
 lower it if `<run-name>.http.jsonl` shows 429s), `--max-rounds`, `--max-tool-calls`, `--context-budget`, `--mirror-row-cap`,
 `--no-score`. Delete `data/spider2_dbt/prep/<task>/` to rebuild a task's preparation.
+
+## The sqlground arm
+
+`--arm sqlground` is the baseline arm with one step added; `--arm all` runs the three arms (`--arm both` stays the
+harness and the baseline). It imports sql-ground (`sql_ground`) and never basejump-core (`sqlground_check.py`).
+
+- **Identical to the baseline:** model, request settings, system prompt, brief, context pack, answer format, rounds
+  (`--max-rounds`), the dbt run and the dbt part of the feedback. No model call is added: the arm gets the same
+  rounds, with more informed feedback.
+- **What is checked:** after each round's `dbt run`, the compiled SQL (`compiled_code` in the work folder's
+  `target/manifest.json`) of every project model whose file the solver has written so far. Models dbt skipped are
+  not compiled by `dbt run`, so they are not checked.
+- **How:** `validate_sql(sql, "duckdb", schema, value_search=..., auto_quote=False)` (DuckDB is one of
+  sql-ground's tested dialects) in a subprocess of the repo venv (timeout `--sqlground-timeout`, 60 s per model).
+  The schema is that of the work folder's `.duckdb` after the round (every schema, table and view with column
+  types: the sources and every model built so far), with the file's catalog as database, so dbt-duckdb's
+  three-part names resolve. Filter values are grounded against the data, the way Basejump's guardrails do it: a
+  first validation records the (column, predicate) pairs, `duck.py values` fetches in one call the column's
+  distinct values whose lower-cased text matches `fuzzy_pattern` of a literal (or a sample of 50 when none does;
+  nothing when more than 10,000 match, or when the column has no non-null value), and a second validation reads
+  them.
+- **Which findings block** (`BLOCKING` in `sqlground_check.py`): `unknown_value` (a string literal in WHERE, JOIN,
+  HAVING or QUALIFY that the column does not hold: the model runs and silently loses rows, which dbt cannot see),
+  and `unknown_column`, `ambiguous_column`, `unknown_table`, `ambiguous_table` only in a model dbt did not build
+  (on a built model DuckDB resolved every name, so they are false by construction; in a failing or ephemeral model
+  they list every wrong name at once, with suggestions, where DuckDB stops at the first). Recorded and never fed
+  back (`NOT_BLOCKING`): `unknown_value_negated` (`!=` / NOT IN on an absent value excludes nothing; defensive
+  filters are common in correct code), `unknown_value_case` (a literal in a CASE WHEN of the select list: mapping
+  CASEs list every documented status, and the task databases are small samples that lack most of them; on the
+  correct models of ten passing tasks this fired 59 times and `unknown_value` in a filter 9 times),
+  `unknown_value_in_partial` (the absent literals of an IN list another literal of which occurs: the filter still
+  returns rows, and defensive supersets such as `kind in ('sale', 'capture', 'refund')` are common), `unanalysable`
+  (sqlglot cannot read the SQL; dbt's error is better), the warnings `unresolved_column` and
+  `value_lookup_failed`, and `identifier_case` (never raised for DuckDB).
+- **Guard against false findings (calibration):** once per task, the check runs on the models the solver did not
+  write that dbt builds in the baseline build and in the round (so they do not depend on the solver's models). A
+  blocking type that fires there is suppressed for the task: sql-ground is wrong on this project's SQL, or the data
+  lacks values that correct code filters on. The run line records the calibration (models, findings, suppressed
+  types).
+- **Feedback:** the findings are appended to the round's dbt feedback, after the dbt result, under a
+  `sql-ground findings` heading, one line per finding with the model file, the type, sql-ground's message and its
+  suggestions; capped at `--feedback-chars`. A round with a fed-back finding is not finished, like a round with
+  dbt errors. Findings of the last round are recorded (`sent: false`) and reach no model.
+- **Recorded per round** (run line `rounds[].sqlground`, and `<task>.rounds/round<N>_sqlground.json`): findings
+  by type, the findings fed back and those held back with the reason, check errors, value queries and seconds, and
+  for the previous round's fed-back findings how many were fixed, persist or were not checked. The line's
+  `sqlground` sums it up. The meta file records the sql-ground build (version, checkout path and commit, sqlglot).
+
+Known limitations: skipped models are not checked; a solver model that compiles but refs a model that failed is
+checked against the table that failed to build (absent, or an older build); suppression is per task and type, so
+one false `unknown_value` in the project silences value checks of the solver's models in that task; a correct filter
+on a value the sample data lacks is fed back (the solver is told only that the value is absent) and can lead the
+model to change a correct filter.
 
 ## Patches to basejump-core
 

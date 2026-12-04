@@ -7,6 +7,11 @@ the repo. Commands:
                                              JSON on stdout
   mirror <file.duckdb> <pg_db> <row_cap>     copy every table and view to Postgres database <pg_db> (dropped and
                                              recreated first) and print a JSON report
+  values <file.duckdb> <requests.json>       for the sqlground arm's value check: per request {"key", "schema",
+                                             "table", "column", "patterns"}, the column's distinct values whose
+                                             lower-cased text is LIKE any pattern (null when more than MAX_MATCHES
+                                             match), or a sample of SAMPLE values when none does (null when the
+                                             column has no non-null value); JSON {key: values}
 
 mirror follows data/spider2_dbt/scripts/pg_roundtrip.py: views are materialized as tables, table and column names are
 lowercased, every schema keeps its name (DuckDB's postgres extension maps an attached catalog's `main` to `public`,
@@ -134,9 +139,43 @@ def mirror(path: str, db: str, row_cap: int) -> None:
     print(json.dumps(report))
 
 
+MAX_MATCHES = 10_000
+SAMPLE = 50
+
+
+def values(path: str, requests_file: str) -> None:
+    con = duckdb.connect()
+    catalog = attach(con, path)
+    with open(requests_file) as f:
+        requests = json.load(f)
+    out: dict = {}
+    for req in requests:
+        col = q(req["column"])
+        source = f"{q(catalog)}.{q(req['schema'] or 'main')}.{q(req['table'])}"
+        select = f"select distinct {col} from {source}"
+        try:
+            where = " or ".join(f"lower(cast({col} as varchar)) like ?" for _ in req["patterns"])
+            rows = con.execute(f"{select} where {where} limit {MAX_MATCHES + 1}", req["patterns"]).fetchall()
+            if len(rows) > MAX_MATCHES:
+                out[req["key"]] = None
+                continue
+            if not rows:
+                rows = con.execute(f"{select} where {col} is not null limit {SAMPLE}").fetchall()
+                if not rows:  # an empty table or an all-null column: no value to ground a literal against
+                    out[req["key"]] = None
+                    continue
+            out[req["key"]] = [r[0] if r[0] is None or isinstance(r[0], str) else str(r[0]) for r in rows]
+        except Exception as e:
+            out[req["key"]] = {"error": str(e).splitlines()[0][:200]}
+    con.close()
+    print(json.dumps(out))
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "schema":
         schema(sys.argv[2])
+    elif len(sys.argv) == 4 and sys.argv[1] == "values":
+        values(sys.argv[2], sys.argv[3])
     elif len(sys.argv) == 5 and sys.argv[1] == "mirror":
         mirror(sys.argv[2], sys.argv[3], int(sys.argv[4]))
     else:

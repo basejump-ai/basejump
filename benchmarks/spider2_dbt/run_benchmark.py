@@ -15,6 +15,7 @@ import asyncio
 import importlib.metadata
 import json
 import shutil
+import subprocess
 import time
 import traceback
 from typing import Any, Optional
@@ -39,8 +40,13 @@ from benchmarks.spider2_dbt.models import (
     resource_for,
 )
 from benchmarks.spider2_dbt.prepare import dbt_run, make_work_folder, prepare_mirror, prepare_task
+from benchmarks.spider2_dbt.sqlground_check import SqlGroundStep
+from benchmarks.spider2_dbt.sqlground_check import feedback_text as sqlground_feedback
 
-ARMS = ("harness", "baseline", "replay")
+ARMS = ("harness", "baseline", "sqlground", "replay")
+# The arms --arm both and --arm all run
+BOTH = ["harness", "baseline"]
+ALL = ["harness", "baseline", "sqlground"]
 
 
 def sql_ground_build() -> str:
@@ -51,7 +57,17 @@ def sql_ground_build() -> str:
         return "not installed"
     direct = dist.read_text("direct_url.json")
     url = json.loads(direct).get("url") if direct else None
-    return f"{dist.version}" + (f" from {url}" if url else "")
+    commit = ""
+    if url and url.startswith("file://"):
+        proc = subprocess.run(
+            ["git", "-C", url.removeprefix("file://"), "rev-parse", "--short", "HEAD"], capture_output=True, text=True
+        )
+        commit = f" at {proc.stdout.strip()}" if proc.returncode == 0 else ""
+    try:
+        sqlglot = f", sqlglot {importlib.metadata.version('sqlglot')}"
+    except importlib.metadata.PackageNotFoundError:
+        sqlglot = ""
+    return f"{dist.version}" + (f" from {url}{commit}" if url else "") + sqlglot
 
 
 def token_totals(calls: list[dict]) -> dict:
@@ -128,14 +144,18 @@ class Runner:
             brief = prompts.task_brief(task, record)
             system = prompts.system_prompt(arm, order_by_hint=self.args.order_by_hint)
             solver: Any
+            ground: Optional[SqlGroundStep] = None
             if arm == "replay":
                 first = brief
                 solver = ReplaySolver(Path(self.args.replay), tid)
-            elif arm == "baseline":
+            elif arm in ("baseline", "sqlground"):
+                # The sqlground arm is the baseline, plus the sql-ground check after each round's dbt run
                 pack, pack_info = prompts.context_pack(record, work, self.args.context_budget)
                 line["context_pack"] = pack_info
                 first = brief + "\n\n" + pack
                 solver = BaselineSolver(self.config, system)
+                if arm == "sqlground":
+                    ground = SqlGroundStep(record, self.args.sqlground_timeout)
             else:
                 from benchmarks.spider2_dbt import harness
 
@@ -200,10 +220,21 @@ class Runner:
                         "missing_produced": produced,
                     }
                 )
+                extra = ""
+                if ground is not None:
+                    check, fed = await ground.after_round(work, files_written, summary)
+                    # Findings of the last round are recorded but reach no model (no extra call is made)
+                    check["sent"] = bool(fed) and round_no < self.args.max_rounds
+                    rounds[-1]["sqlground"] = check
+                    write_json(logs / f"round{round_no}_sqlground.json", check)
+                    if fed:
+                        # A round with sql-ground findings is not finished, like a round with dbt errors
+                        clean = False
+                        extra = sqlground_feedback(fed, self.args.feedback_chars)
                 if clean and produced is not False and written:
                     break
                 if round_no < self.args.max_rounds:
-                    prompt = prompts.feedback(summary, missing, written, refused, self.args.feedback_chars)
+                    prompt = prompts.feedback(summary, missing, written, refused, self.args.feedback_chars, extra)
                     if error:
                         prompt = f"Your previous attempt ended without an answer ({error}).\n\n" + prompt
             line["solve_seconds"] = round(time.monotonic() - t_solve, 1)
@@ -212,6 +243,21 @@ class Runner:
             line["files_written"] = files_written
             line["all_missing_produced"] = prompts.missing_produced(missing, summary)
             line["final_dbt_clean"] = bool(summary) and not summary["error"] and not summary["fatal"]
+            if ground is not None:
+                checks = [r["sqlground"] for r in rounds if "sqlground" in r]
+                fed_types: dict[str, int] = {}
+                for c in checks:
+                    if c["sent"]:
+                        for k, v in c["fed_back_by_type"].items():
+                            fed_types[k] = fed_types.get(k, 0) + v
+                line["sqlground"] = {
+                    "calibration": ground.calibration,
+                    "rounds_with_feedback_sent": sum(1 for c in checks if c["sent"]),
+                    "fed_back_by_type": fed_types,
+                    "blocking_left_at_end": len(ground.last_fed),
+                    # Calibration included (it runs within the first round's check)
+                    "seconds": round(sum(c["seconds"] for c in checks), 1),
+                }
             calls = solver.calls
             line["llm_calls"] = len(calls)
             line["tokens"] = token_totals(calls)
@@ -425,7 +471,12 @@ def print_scores(results: dict) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--arm", choices=["harness", "baseline", "both", "replay"], default="both")
+    parser.add_argument(
+        "--arm",
+        choices=["harness", "baseline", "sqlground", "both", "all", "replay"],
+        default="both",
+        help="both: harness and baseline; all: harness, baseline and sqlground",
+    )
     parser.add_argument("--replay", default=None, help="With --arm replay: folder of answer files <task>.md")
     parser.add_argument("--run-name", default=None)
     parser.add_argument("--tasks", default=None, help="Comma-separated task ids")
@@ -440,6 +491,9 @@ def main() -> None:
     parser.add_argument("--llm-timeout", type=float, default=600, help="Seconds per model call, both arms")
     parser.add_argument("--context-budget", type=int, default=60000, help="Baseline context pack, in tokens")
     parser.add_argument("--feedback-chars", type=int, default=8000, help="Cap on the dbt feedback per round")
+    parser.add_argument(
+        "--sqlground-timeout", type=float, default=600, help="Seconds per sql-ground check (sqlground arm)"
+    )
     parser.add_argument("--dbt-timeout", type=float, default=900, help="Seconds per dbt command")
     parser.add_argument("--mirror-row-cap", type=int, default=2_000_000, help="Rows per table in the Postgres mirror")
     parser.add_argument(
@@ -472,7 +526,7 @@ def main() -> None:
         tasks = [by_id[t] for t in wanted]
     if args.limit:
         tasks = tasks[: args.limit]
-    arms = ["harness", "baseline"] if args.arm == "both" else [args.arm]
+    arms = {"both": BOTH, "all": ALL}.get(args.arm, [args.arm])
     config = ModelConfig(
         model=args.model,
         deployment=args.deployment or default_deployment(args.model),
