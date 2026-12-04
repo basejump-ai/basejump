@@ -537,6 +537,7 @@ def test_the_search_tool_is_offered_only_with_the_code_tool():
         chat.result_store = mock.Mock()
         chat.memory = SimpleNamespace(query_result=mock.Mock())
         chat.use_docs_tool = False
+        chat.sql_checks = enums.SQLChecks.FULL
 
         async def sql_tool_context(service_context, conn):
             return tool_context(conn_id=conn.conn_id, db_id=conn.db_id)
