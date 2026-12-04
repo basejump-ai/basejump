@@ -4,8 +4,7 @@ FakeEmbedding hashes words into a fixed-size vector: the same text always gets t
 share words are similar, so vector search still returns sensible tables.
 
 FakeLLM plays the part of a function-calling model with a fixed script. With the data agent's tools it asks for
-tables, runs a SELECT on the first table it was given (twice, since the first call only returns planning
-instructions), then answers. With a single output-schema tool (FunctionCallingProgram) it calls that tool with
+tables, runs a SELECT on the first table it was given, then answers. With a single output-schema tool (FunctionCallingProgram) it calls that tool with
 default values for each field. Without tools it answers yes/no questions with "False" and anything else with a
 fixed sentence.
 """
@@ -47,8 +46,7 @@ FAKE_ANSWER = "Here is the report you asked for. (This answer comes from the fak
 # Table and column lines in the get_sql_tables output
 TABLE_NAME_PATTERN = re.compile(r"table_name: (\S+)")
 COLUMN_NAME_PATTERN = re.compile(r"column_name: (\w+)")
-# The SQL tool's reply asking for a query plan, and the result_uuid at the end of its reply with results
-PLAN_SQL_MARKER = "Run this tool again"
+# The result_uuid at the end of the SQL tool's reply with results
 RESULT_UUID_PATTERN = re.compile(r"The result_uuid to do this is ([0-9a-f-]{36})")
 # Prompts that ask for a chart
 CHART_WORDS = re.compile(r"\b(chart|plot|graph|visuali[sz]e)", re.IGNORECASE)
@@ -258,9 +256,6 @@ class FakeLLM(FunctionCallingLLM):
                     return self._tool_call(sql_tool, {"sql_query": sql_query})
             if last_result and last_tool == sql_tool:
                 sql_output = str(last_result.content)
-                # The first call only returns instructions to plan the query, so run it once more
-                if PLAN_SQL_MARKER in sql_output:
-                    return self._tool_call(sql_tool, self._last_tool_kwargs(turn, sql_tool))
                 prompt = self._last_user_prompt(messages)
                 result_uuid = RESULT_UUID_PATTERN.search(sql_output)
                 if result_uuid and constants.VIS_TOOL_NM in tool_names and CHART_WORDS.search(prompt):
@@ -323,14 +318,6 @@ class FakeLLM(FunctionCallingLLM):
         if not columns:
             return None
         return f"SELECT {', '.join(columns)} FROM {table_match.group(1)}"
-
-    @staticmethod
-    def _last_tool_kwargs(messages: Sequence[ChatMessage], tool_name: str) -> dict:
-        for message in reversed(messages):
-            for tool_call in message.additional_kwargs.get("tool_calls", []):
-                if tool_call.tool_name == tool_name:
-                    return tool_call.tool_kwargs
-        return {}
 
     @staticmethod
     def _tool_call(tool_name: str, kwargs: dict) -> ChatMessage:

@@ -15,7 +15,7 @@ from basejump.core.models import enums, errors
 from basejump.core.models import schemas as sch
 from basejump.core.service.agents.tools.sql import guardrails as guardrails_module
 from basejump.core.service.agents.tools.sql.guardrails import SQLGuardrails, build_schema
-from basejump.core.service.agents.tools.sql.runner import SQLRunnerTool
+from basejump.core.service.agents.tools.sql.runner import STUCK_IN_LOOP_MAX_CT, SQLRunnerTool
 
 JINJA_SCHEMAS = [sch.DBSchema(schema_nm="sales{{region}}", jinja_values={"region": "_nw"})]
 
@@ -226,13 +226,13 @@ def sql_tool() -> SQLRunnerTool:
     tool.sqlglot_dialect = "postgres"
     tool.schemas = JINJA_SCHEMAS
     tool.guardrails = guard()
-    tool.sql_query_created = True
     tool.prior_sql_query = None
     tool.stuck_in_loop_ct = 0
     tool.col_check_ct = 0
     tool.provided_sample_vals = False
     tool.select_sample_values = False
     tool.verbose = False
+    tool.sql_checks = enums.SQLChecks.FULL
     tool.llm = SimpleNamespace()  # type: ignore[assignment]
     tool.chat_metadata = SimpleNamespace(semcache_response=None)  # type: ignore[assignment]
     tool.check_strict_mode = lambda: None  # type: ignore[method-assign]
@@ -281,17 +281,13 @@ def test_sql_tool_returns_filter_value_problems_to_the_llm():
     assert [call[0] for call in calls] == ["verify_filter_values"]
 
 
-def test_sql_tool_plans_before_checking_filter_values():
-    tool = sql_tool()
-    tool.sql_query_created = False
-
-    async def create_sql_query(initial_sql_query):
-        return f"plan for {initial_sql_query}"
-
-    tool.create_sql_query = create_sql_query  # type: ignore[method-assign]
-    msg, calls = run_tool(tool, "SELECT name FROM sales_nw.customers")
-    assert msg == "plan for SELECT name FROM sales_nw.customers"
-    assert calls == []
+def test_sql_tool_runs_a_new_query_on_the_first_call():
+    msg, calls = run_tool(sql_tool(), "SELECT name FROM sales_nw.customers")
+    assert msg == "ran"
+    assert calls == [
+        ("verify_filter_values", "SELECT name FROM sales_nw.customers"),
+        ("run", "SELECT name FROM sales_nw.customers"),
+    ]
 
 
 @pytest.mark.parametrize("select_sample_values", [True, False])
@@ -344,20 +340,159 @@ def test_semantic_cache_response_differing_only_in_its_where_clause_stays_verifi
     assert semcache_response.verified is False
 
 
+# The checks option
+
+HALLUCINATED = "SELECT * FROM sales_nw.orders_typo WHERE region = 'Cal'"
+
+
+def failing_check(sql_query):
+    raise AssertionError("The table and column check must not run")
+
+
+def tool_with_checks(sql_checks: enums.SQLChecks) -> SQLRunnerTool:
+    tool = sql_tool()
+    tool.sql_checks = sql_checks
+    return tool
+
+
+def test_without_checks_the_query_runs_as_written():
+    tool = tool_with_checks(enums.SQLChecks.NONE)
+    tool.guardrails.check = failing_check  # type: ignore[method-assign]
+    msg, calls = run_tool(tool, HALLUCINATED, filter_feedback="Fix the filter")
+    assert msg == "ran"
+    # No filter value check either
+    assert calls == [("run", HALLUCINATED)]
+
+
+def test_without_checks_names_are_not_quoted():
+    sql_query = "SELECT customercode FROM sales_nw.customers"
+    _, calls = run_tool(tool_with_checks(enums.SQLChecks.NONE), sql_query)
+    assert calls == [("run", sql_query)]
+
+
+def test_without_checks_strict_mode_still_stops_a_member():
+    tool = tool_with_checks(enums.SQLChecks.NONE)
+    del tool.check_strict_mode  # the real one
+    tool.prompt_metadata = SimpleNamespace(user_role=enums.UserRoles.MEMBER.value)  # type: ignore[assignment]
+    tool.chat_metadata = SimpleNamespace(  # type: ignore[assignment]
+        semcache_response=None, verify_mode=enums.VerifyMode.STRICT
+    )
+    with pytest.raises(errors.StrictModeFlagged):
+        run_tool(tool, "SELECT name FROM sales_nw.customers")
+
+
+def test_without_checks_only_read_only_queries_run():
+    msg, calls = run_tool(tool_with_checks(enums.SQLChecks.NONE), "DELETE FROM sales_nw.customers")
+    assert msg.startswith("Only a single read-only query can be run")
+    assert calls == []
+
+
+def test_without_checks_the_repeated_query_guard_still_applies():
+    tool = tool_with_checks(enums.SQLChecks.NONE)
+    for _ in range(1 + STUCK_IN_LOOP_MAX_CT):
+        assert run_tool(tool, HALLUCINATED)[0] == "ran"
+    with pytest.raises(Exception, match="Reached max iterations."):
+        run_tool(tool, HALLUCINATED)
+
+
+@pytest.mark.parametrize("sql_checks", [enums.SQLChecks.SQL_GROUND, enums.SQLChecks.FULL])
+def test_sql_ground_checks_run_in_both_modes_that_check(sql_checks):
+    msg, calls = run_tool(tool_with_checks(sql_checks), HALLUCINATED)
+    assert msg.startswith("The SQL query has 2 problems.")
+    assert calls == []
+    tool = tool_with_checks(sql_checks)
+    msg, calls = run_tool(tool, "SELECT name FROM sales_nw.customers WHERE state = 'Cal'", "Fix the filter")
+    assert msg == "Fix the filter"
+    # The corrected SQL of the table and column check is what runs
+    msg, calls = run_tool(tool, "SELECT customercode FROM sales_nw.customers")
+    assert calls[-1] == ("run", 'SELECT "CustomerCode" FROM sales_nw.customers')
+
+
+@pytest.mark.parametrize("sql_checks", [enums.SQLChecks.SQL_GROUND, enums.SQLChecks.FULL])
+def test_sample_values_are_only_offered_with_full_checks(sql_checks):
+    tool = tool_with_checks(sql_checks)
+    tool.select_sample_values = True
+    tool.client_conn_params = SimpleNamespace()  # type: ignore[assignment]
+
+    async def verify_filter_values(sql_query, before_fetch=None):
+        raise errors.UnverifiedColumns("Column verification failed")
+
+    class FakeSampler:
+        def __init__(self, sqlglot_dialect, conn_params):
+            pass
+
+        async def get_where_clause_sample_values(self, sql_query):
+            return "Column: sales_nw.customers.state\n    Values: CA, NY"
+
+    async def run_ai_sql_query(sql_query):
+        return "ran"
+
+    tool.guardrails.verify_filter_values = verify_filter_values  # type: ignore[method-assign]
+    tool.run_ai_sql_query = run_ai_sql_query  # type: ignore[method-assign]
+    with mock.patch("basejump.core.service.agents.tools.sql.runner.SQLSampler", FakeSampler):
+        msg = asyncio.run(tool.run_sql("SELECT name FROM sales_nw.customers WHERE state = 'Cal'"))
+    if sql_checks is enums.SQLChecks.FULL:
+        assert "Values: CA, NY" in msg
+    else:
+        assert msg == "ran"
+
+
+@pytest.mark.parametrize("sql_checks", list(enums.SQLChecks))
+def test_the_rewrite_hint_on_a_database_error_is_only_given_with_full_checks(sql_checks):
+    tool = tool_with_checks(sql_checks)
+    tool.db = SimpleNamespace(rollback=mock.AsyncMock())  # type: ignore[assignment]
+
+    async def run_ai_sql_query(sql_query):
+        raise RuntimeError('column "nme" does not exist')
+
+    tool.run_ai_sql_query = run_ai_sql_query  # type: ignore[method-assign]
+    msg = asyncio.run(tool._run_sql("SELECT nme FROM sales_nw.customers"))
+    assert 'column "nme" does not exist' in msg
+    assert ("Let's verify step by step" in msg) is (sql_checks is enums.SQLChecks.FULL)
+
+
 # Query similarity
 
 
-def test_a_repeated_query_is_not_planned_again():
+# The repeated-query guard
+
+
+def test_the_same_query_runs_at_most_four_times_in_a_row():
+    tool = sql_tool()
+    sql_query = "SELECT name FROM sales_nw.customers"
+    for _ in range(1 + STUCK_IN_LOOP_MAX_CT):
+        assert run_tool(tool, sql_query)[0] == "ran"
+    with pytest.raises(Exception, match="Reached max iterations."):
+        run_tool(tool, sql_query)
+
+
+def test_a_different_query_starts_the_count_again():
+    tool = sql_tool()
+    for _ in range(STUCK_IN_LOOP_MAX_CT):
+        run_tool(tool, "SELECT name FROM sales_nw.customers")
+    for _ in range(1 + STUCK_IN_LOOP_MAX_CT):
+        assert run_tool(tool, "SELECT state FROM sales_nw.customers")[0] == "ran"
+    with pytest.raises(Exception, match="Reached max iterations."):
+        run_tool(tool, "SELECT state FROM sales_nw.customers")
+
+
+def test_queries_rejected_by_the_table_and_column_checks_are_not_counted():
+    tool = sql_tool()
+    sql_query = "SELECT * FROM sales_nw.customers"
+    for _ in range(2 * (1 + STUCK_IN_LOOP_MAX_CT)):
+        assert run_tool(tool, sql_query)[0].startswith("The SQL query has 1 problem")
+    assert tool.stuck_in_loop_ct == 0
+
+
+def test_an_equivalent_query_is_not_a_new_prior_query():
     tool = SQLRunnerTool.__new__(SQLRunnerTool)
     tool.sqlglot_dialect = "postgres"
     tool.stuck_in_loop_ct = 0
     tool.prior_sql_query = "SELECT c.name, c.state FROM sales_nw.customers c"
-    tool.sql_query_created = True
     # The same query with another alias and column order
     asyncio.run(tool._check_prior_sql("SELECT x.state, x.name FROM sales_nw.customers x"))
-    assert tool.sql_query_created is True
+    assert tool.prior_sql_query == "SELECT c.name, c.state FROM sales_nw.customers c"
     asyncio.run(tool._check_prior_sql("SELECT id FROM sales_nw.orders"))
-    assert tool.sql_query_created is False
     assert tool.prior_sql_query == "SELECT id FROM sales_nw.orders"
 
 

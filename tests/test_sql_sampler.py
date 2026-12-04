@@ -221,33 +221,6 @@ def test_format_sample_value(value, expected):
 # Prompt text built from a SQL query
 
 
-def test_select_sample_values_with_functions_and_aliases():
-    sql_query = (
-        "SELECT UPPER(c.name) AS customer_name, c.state AS st, COUNT(o.order_id) AS order_ct "
-        "FROM sales.customers c JOIN sales.orders o ON o.customer_id = c.customer_id "
-        "WHERE c.state = 'CA' GROUP BY UPPER(c.name), c.state"
-    )
-    results = {
-        "sales.customers": query_result_df(["name", "state", "customer_id"], CUSTOMER_ROWS),
-        "sales.orders": query_result_df(["order_id", "customer_id"], [(9001, 101), (9002, 102)]),
-    }
-    queries: list[str] = []
-    sampler = SQLSampler(sqlglot_dialect="postgres", conn_params=SimpleNamespace())  # type: ignore[arg-type]
-    with mock.patch.object(sampler_module, "ClientQueryRunner", FakeQueryRunner(results=results, queries=queries)):
-        columns, sample_str = asyncio.run(sampler.get_select_sample_values(sql_query=sql_query))
-    assert columns is not None and sample_str is not None
-    samples = parse_samples(sample_str)
-    assert set(samples) == set(columns)
-    assert samples["sales.customers.name"] == "Alice Smith, Bob Jones, Carol White"
-    assert samples["sales.customers.state"] == "CA, NY, TX"
-    assert samples["sales.customers.customer_id"] == "101, 102, 103"
-    assert samples["sales.orders.order_id"] == "9001, 9002"
-    assert samples["sales.orders.customer_id"] == "101, 102"
-    # The sample queries select the underlying columns, not the expressions or aliases of the original query
-    for query in queries:
-        assert "UPPER" not in query and "customer_name" not in query and "COUNT" not in query
-
-
 def test_where_clause_sample_values():
     sql_query = "SELECT c.name FROM sales.customers c WHERE c.state = 'California'"
     results = {"sales.customers": query_result_df(["state"], [("CA",), ("NY",)])}
@@ -294,7 +267,7 @@ def sampler(dialect: str = "postgres") -> SQLSampler:
     return SQLSampler(sqlglot_dialect=dialect, conn_params=SimpleNamespace())  # type: ignore[arg-type]
 
 
-def test_query_columns_are_traced_through_aliases_ctes_and_subqueries():
+def test_where_clause_columns_are_traced_through_aliases_ctes_and_subqueries():
     sql_query = """
         WITH recent AS (SELECT o.customer_id, o.amount AS amt FROM sales.orders o WHERE o.status = 'open')
         SELECT c.name, SUM(r.amt) FROM sales.customers c
@@ -302,14 +275,9 @@ def test_query_columns_are_traced_through_aliases_ctes_and_subqueries():
         WHERE c.state IN (SELECT state FROM sales.regions WHERE region = 'West')
         GROUP BY c.name
     """
-    assert column_strs(sampler().get_query_columns(sql_query)) == [
-        "sales.orders.customer_id",
-        "sales.orders.amount",
+    assert column_strs(sampler().get_where_clause_columns(sql_query)) == [
         "sales.orders.status",
-        "sales.regions.state",
         "sales.regions.region",
-        "sales.customers.name",
-        "sales.customers.customer_id",
         "sales.customers.state",
     ]
 
@@ -327,11 +295,11 @@ def test_where_clause_columns():
 
 def test_columns_of_a_query_without_a_where_clause():
     assert sampler().get_where_clause_columns("SELECT name FROM customers") == []
-    assert column_strs(sampler().get_query_columns("SELECT name FROM customers")) == ["customers.name"]
 
 
 def test_columns_keep_the_spelling_of_the_query():
-    assert column_strs(sampler("snowflake").get_query_columns('SELECT "Name", state FROM Sales.Customers')) == [
+    sql_query = "SELECT id FROM Sales.Customers WHERE \"Name\" = 'x' AND state = 'CA'"
+    assert column_strs(sampler("snowflake").get_where_clause_columns(sql_query)) == [
         "Sales.Customers.Name",
         "Sales.Customers.state",
     ]
@@ -339,6 +307,4 @@ def test_columns_keep_the_spelling_of_the_query():
 
 @pytest.mark.parametrize("sql_query", ["SELEC name FRM customers", "SELECT 1; SELECT 2", ""])
 def test_queries_that_cannot_be_analysed_have_no_columns(sql_query):
-    assert sampler().get_query_columns(sql_query) == []
     assert sampler().get_where_clause_columns(sql_query) == []
-    assert asyncio.run(sampler().get_select_sample_values(sql_query)) == (None, None)

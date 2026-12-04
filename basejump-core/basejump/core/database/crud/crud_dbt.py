@@ -532,6 +532,26 @@ async def replace_dbt_project(
     return changed
 
 
+async def get_dbt_code_by_ids(
+    db: AsyncSession, db_id: int, unique_ids: list[str], compiled: bool = False
+) -> dict[str, str]:
+    """The code stored for the relations with the given unique IDs, by unique ID: the dbt code as written, or the
+    compiled SQL with compiled. Only that one code column is read, and relations without code are left out."""
+    column = DbtRelationInfo.compiled_code if compiled else DbtRelationInfo.raw_code
+    wanted = list(dict.fromkeys(unique_ids))
+    code: dict[str, str] = {}
+    # Asked for in batches: a single IN (...) with every ID could pass the limit on bind parameters
+    for start in range(0, len(wanted), IN_CLAUSE_BATCH_SIZE):
+        end = start + IN_CLAUSE_BATCH_SIZE
+        stmt = select(DbtRelationInfo.unique_id, column).where(
+            DbtRelationInfo.db_id == db_id,
+            DbtRelationInfo.unique_id.in_(wanted[start:end]),
+        )
+        result = await db.execute(stmt)
+        code.update({unique_id: text for unique_id, text in result.all() if text and text.strip()})
+    return code
+
+
 async def get_dbt_relations(db: AsyncSession, db_id: int, unique_ids: list[str]) -> list[DbtRelation]:
     """The stored relations with the given unique IDs, without their code."""
     # Asked for in batches: a single IN (...) with every ID could pass the limit on bind parameters

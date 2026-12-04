@@ -250,7 +250,9 @@ class ChatMessageHandler(MessageHandler):
             raise errors.InvariantViolation("save_messages needs a PromptMetadata, not a PromptMetadataBase")
         # TODO: Performance could possibly be improved to not update the vector DB table every time
         # for the index_created flg
-        await crud_chat.index_chat_history(
+        # A message that can't be indexed (such as one over the embedding model's input limit) is logged and left
+        # out of vector memory, and is still saved below, so the answer is not lost
+        not_indexed = await crud_chat.index_chat_history(
             db=db,
             client_uuid=self.prompt_metadata.client_uuid,
             chat_id=self.chat_metadata.chat_id,
@@ -269,7 +271,7 @@ class ChatMessageHandler(MessageHandler):
                 prompt_metadata=self.prompt_metadata,
                 chat_metadata=self.chat_metadata,
                 query_result=self.query_result,
-                msg_in_index=True,
+                msg_in_index=str(api_message.msg_uuid) not in not_indexed,
             )
         # Remove everything from current chat history
         self.chat_metadata.curr_chat_history = []

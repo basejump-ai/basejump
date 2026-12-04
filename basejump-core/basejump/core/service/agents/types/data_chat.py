@@ -1,5 +1,6 @@
 """Defines the AI models and routers to use for text to SQL"""
 
+import asyncio
 import uuid
 from datetime import datetime, timedelta
 from random import choice
@@ -21,8 +22,8 @@ from basejump.core.database.crud import (
 from basejump.core.database.result import store
 from basejump.core.models import constants, enums, errors, models, prompts
 from basejump.core.models import schemas as sch
+from basejump.core.service.agents.context import supplement
 from basejump.core.service.agents.memory.agent import AgentMemory
-from basejump.core.service.agents.memory.semantic import SemanticMemory
 from basejump.core.service.agents.message import ChatMessageHandler
 from basejump.core.service.agents.setup import ChatAgentSetup
 from basejump.core.service.agents.tools import utils as tool_utils
@@ -57,6 +58,8 @@ class DataChatAgent(ChatAgent):
         conn_id: Optional[int] = None,
         verbose: bool = False,
         use_docs_tool: bool = False,
+        use_sql_examples: bool = True,
+        sql_checks: enums.SQLChecks = enums.SQLChecks.FULL,
     ):
         if memory and chat_history:
             logger.warning(
@@ -81,9 +84,13 @@ will be ignored; using memory's chat history instead."""
             result_store=result_store,
         )
         self.service_context = service_context
+        # The SQL examples and the cached answers share it, so the cache is set up once per chat
+        self.semantic_memory = memory.semantic_memory
         self.db_conn_params = db_conn_params
         self.select_sample_values = select_sample_values
         self.use_semantic_cache = use_semantic_cache
+        self.use_sql_examples = use_sql_examples
+        self.sql_checks = sql_checks
         self.conn_id = conn_id
         self.use_docs_tool = use_docs_tool
         if self.verbose:
@@ -119,8 +126,9 @@ will be ignored; using memory's chat history instead."""
             sql_tool_context = await tool_utils.get_sql_tool_context(service_context=self.service_context, conn=conn)
             self.sql_tool_contexts.append(sql_tool_context)
         await self.db.commit()  # NOTE: Closing transaction to avoid idle in transaction
-        # The databases whose dbt project has code stored, which also get the dbt code tool. A database indexed from
-        # the database itself has no dbt project, and a project without any code has nothing for the tool to show.
+        # The databases whose dbt project has code stored, which also get the dbt code tools (read and search). A
+        # database indexed from the database itself has no dbt project, and a project without any code has nothing
+        # for the tools to show.
         # These are looked up after the connections have been read and committed, since a rollback expires the
         # connection objects
         dbt_code_db_ids = set()
@@ -146,6 +154,7 @@ will be ignored; using memory's chat history instead."""
                 chat_metadata=self.chat_metadata,
                 query_result=self.memory.query_result,
                 use_docs=self.use_docs_tool,
+                sql_checks=self.sql_checks,
             )
             tools += await self._sql_tool.get_tools()
             if sql_tool_context.db_id in dbt_code_db_ids:
@@ -222,13 +231,53 @@ will be ignored; using memory's chat history instead."""
         # Prompt the AI
         # Modify the prompt if needed
         if not self.sql_tool_contexts:
-            prompt = prompts.NO_DB_ACCESS_PROMPT.format(prompt=prompt)
-        elif self.use_semantic_cache:
+            return await self._chat_base(prompt=prompts.NO_DB_ACCESS_PROMPT.format(prompt=prompt))
+        if self.use_semantic_cache:
             if message_pair := await self.check_semantic_memory(prompt=prompt):
                 if message_pair.response:
                     return await self._get_message(response=message_pair.response.response)
-                prompt = message_pair.prompt.prompt
-        return await self._chat_base(prompt=prompt)
+                return await self._chat_base(prompt=message_pair.prompt.prompt)
+        llm_prompt = supplement.supplement_prompt(prompt=prompt, sections=await self.get_prompt_context(prompt=prompt))
+        try:
+            return await self._chat_base(prompt=llm_prompt)
+        finally:
+            if llm_prompt != prompt:
+                self._restore_prompt_in_history(llm_prompt=llm_prompt, prompt=prompt)
+
+    async def get_prompt_context(self, prompt: str) -> list[str]:
+        """Context for the LLM to read with the user's question, looked up again for each question.
+
+        Each source is bounded by a timeout and its failures are logged, so a source that is slow or broken leaves
+        its context out instead of failing or holding up the chat.
+        """
+        sections = []
+        if self.use_sql_examples:
+            try:
+                async with asyncio.timeout(constants.PROMPT_CONTEXT_TIMEOUT):
+                    sections.append(
+                        await supplement.get_sql_examples(
+                            prompt=prompt,
+                            client_id=self.prompt_metadata.client_id,
+                            sql_tool_contexts=self.sql_tool_contexts,
+                            semantic_memory=self.semantic_memory,
+                            max_chars=constants.PROMPT_CONTEXT_MAX_CHARS,
+                        )
+                    )
+            except TimeoutError:
+                logger.warning(
+                    "Left out the verified SQL query examples: the lookup took over %s seconds",
+                    constants.PROMPT_CONTEXT_TIMEOUT,
+                )
+            except Exception as e:
+                logger.error("Left out the verified SQL query examples: the lookup failed: %s", str(e))
+        return [section for section in sections if section]
+
+    def _restore_prompt_in_history(self, llm_prompt: str, prompt: str) -> None:
+        """The agent adds the message it sent to the chat history it was given, so put the user's own words back
+        there: context is looked up again for each question and must not pile up in the history"""
+        for message in self.memory.chat_history:
+            if message.role == MessageRole.USER and message.content == llm_prompt:
+                message.content = prompt
 
     async def check_semantic_memory(self, prompt: str) -> Optional[sch.MessagePair]:
         conn_uuids = {str(conn_context.conn_uuid) for conn_context in self.sql_tool_contexts}
@@ -305,9 +354,7 @@ will be ignored; using memory's chat history instead."""
 
     async def check_cache(self, prompt, conn_uuids: set[str], db_uuids: set[str]) -> Optional[sch.MessagePair]:
         # See if a similar prompt has been cached
-        semantic_memory = SemanticMemory(
-            redis_client_async=self.service_context.redis_client_async, client_id=self.prompt_metadata.client_id
-        )
+        semantic_memory = self.semantic_memory
         semcache_responses = []
         for db_uuid in db_uuids:
             semcache_responses += await semantic_memory.get_cached_prompts(

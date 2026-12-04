@@ -135,11 +135,9 @@ class AgentMemory(SimpleAgentMemory):
             logger.info("Retrieved the following messages for chat history: %s", msgs)
             if not all([message.timestamp for message in msgs]):
                 return [ChatMessage(role=MessageRole.SYSTEM, content=system_prompt, timestamp=datetime.now())]
-            min_timestamp = min([message.timestamp for message in msgs]) - timedelta(seconds=1)  # type: ignore
-            # Always add the system prompt as the earliest timestamped message
-            chat_history = [ChatMessage(role=MessageRole.SYSTEM, content=system_prompt, timestamp=min_timestamp)]
-            # Add the retrieved messages to chat history
-            chat_history += msgs
+            # Add the retrieved messages to chat history. There may be none, such as when none of the chat's messages
+            # could be indexed because they were over the embedding model's input limit.
+            chat_history = list(msgs)
             # Check if retrieved messages include the latest message. If not, then add it
             latest_msg = full_chat_history[-1]
             msg_included = any([True if latest_msg.content == msg.content else False for msg in msgs])
@@ -160,6 +158,11 @@ class AgentMemory(SimpleAgentMemory):
                         logger.warning(warning_message)
                 except IndexError:
                     logger.warning(warning_message)
+            if not chat_history:
+                return [ChatMessage(role=MessageRole.SYSTEM, content=system_prompt, timestamp=datetime.now())]
+            # Always add the system prompt as the earliest timestamped message
+            min_timestamp = min([message.timestamp for message in chat_history]) - timedelta(seconds=1)  # type: ignore
+            chat_history.append(ChatMessage(role=MessageRole.SYSTEM, content=system_prompt, timestamp=min_timestamp))
             # Sort all messages in order
             chat_history.sort(key=lambda msg: msg.timestamp)  # type: ignore
         except (redis.exceptions.ResponseError, ValueError) as e:

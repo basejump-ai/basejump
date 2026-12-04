@@ -17,7 +17,7 @@ from basejump.core.models import constants, enums, errors, models
 from basejump.core.models import schemas as sch
 from basejump.core.models.ai.catalog import AICatalog
 from basejump.core.service.agents.tools import utils as tool_utils
-from basejump.core.service.agents.tools.base import BaseTool
+from basejump.core.service.agents.tools.base import BaseTool, describe_tool
 
 # NOTE: Not currently used by this module: charts are stored as JSON in Postgres (VisualResultHistory)
 bucket_name = os.getenv("CHARTS_BUCKET_NAME", "datasetsfromchat")
@@ -54,8 +54,10 @@ class VisTool(BaseTool):
         tool_metadata = create_tool_metadata(
             fn=func,
             name=constants.VIS_TOOL_NM,
-            description="""This tool returns a visualization of the data that can be \
-shown to the user to provide more insight into their data.""",
+            description=describe_tool(
+                """This tool returns a visualization of the data that can be \
+shown to the user to provide more insight into their data."""
+            ),
         )
         plot_tool = FunctionTool.from_defaults(fn=func, async_fn=func, tool_metadata=tool_metadata)
         return plot_tool
