@@ -1730,6 +1730,7 @@ def setup_tools(dbt_code_db_ids: set[int], failing_db_ids: frozenset[int] = froz
     agent.llm = mock.Mock()
     agent.db_conn_params = mock.Mock()
     agent.select_sample_values = False
+    agent.sql_checks = enums.SQLChecks.FULL
     agent.result_store = mock.Mock()
     agent.memory = SimpleNamespace(query_result=mock.Mock())
     agent.use_docs_tool = False

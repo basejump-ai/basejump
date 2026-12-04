@@ -71,6 +71,17 @@ tables and columns that exist (sql-ground, which also quotes names the database 
 WHERE clause values the column holds. A failed check returns its feedback to the agent instead of running the query.
 The chat stops when the agent sends the same query a fifth time in a row, so a query runs at most four times in a row.
 
+`DataChatAgent(sql_checks=...)` selects the accuracy checks (`basejump.core.models.enums.SQLChecks`):
+- `FULL` (the default): the sql-ground checks and the other accuracy helpers: with `select_sample_values=True`,
+  sample values of the WHERE clause columns when their values can't be checked, and a hint to rewrite the query
+  using only the tables in context when the database returns an error.
+- `SQL_GROUND`: only sql-ground's table and column check (and its quoting of names) and its filter value check.
+- `NONE`: the query runs as the model wrote it. Names the database only finds spelled exactly are not quoted for
+  it, so getting them right is up to the model.
+
+The read-only check, the query length limit, timeouts, the repeated-query guard and strict verify mode apply in every
+mode. The verified SQL examples below are context, not a check, and have their own switch.
+
 ### Verified SQL queries
 SQL queries that users marked as correct are stored with their prompts in the semantic cache of the client and
 database (`basejump.core.service.agents.context.utils.upload_sql_query_example`). Before each question reaches the LLM, the data agent searches the cache of every database it can query for
