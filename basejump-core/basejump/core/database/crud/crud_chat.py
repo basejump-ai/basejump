@@ -394,6 +394,8 @@ async def index_chat_history(
                 continue
             # VectorMemory deletes the node before writing it again with the message added, so the messages before
             # this one are put back without it
+            if previous_node is None:
+                raise errors.InvariantViolation("A message that adds to a node needs the node it adds to")
             vector_memory.cur_batch_textnode = previous_node
             if node_in_store:
                 try:
