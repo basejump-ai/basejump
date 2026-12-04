@@ -20,7 +20,7 @@ from basejump.core.models.prompts import CREATE_SQL_QUERY_PROMPT, get_sql_result
 from basejump.core.service.agents.memory.semantic import SemanticMemory
 from basejump.core.service.agents.message import ChatMessageHandler
 from basejump.core.service.agents.tools import utils as tool_utils
-from basejump.core.service.agents.tools.base import BaseTool
+from basejump.core.service.agents.tools.base import BaseTool, describe_tool
 from basejump.core.service.agents.tools.sql.guardrails import SQLGuardrails
 from basejump.core.service.agents.tools.sql.sampler import SQLSampler
 from basejump.core.service.agents.utils import get_title_description
@@ -93,7 +93,7 @@ class SQLRunnerTool(BaseTool):
         tool_metadata = create_tool_metadata(
             fn=func,
             name=name,
-            description="Run this function to execute a SQL query",
+            description=describe_tool("Run this function to execute a SQL query"),
         )
         sql_exec_tool = FunctionTool.from_defaults(fn=func, async_fn=func, tool_metadata=tool_metadata)
 

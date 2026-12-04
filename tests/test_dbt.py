@@ -42,6 +42,7 @@ from basejump.core.database.manager import TableManager
 from basejump.core.models import constants, enums, errors, models
 from basejump.core.models import schemas as sch
 from basejump.core.service.agents.tools import dbt as dbt_tool_module
+from basejump.core.service.agents.tools.base import MAX_TOOL_DESCRIPTION_CHARS
 from basejump.core.service.agents.tools.dbt import MAX_CODE_CHARS, DbtCodeTool
 from basejump.core.service.agents.types import data_chat
 
@@ -1485,6 +1486,28 @@ def test_tool_metadata():
     assert function_tool.metadata.description == (
         description + " Here is a description of the SQL database connection: Claims warehouse"
     )
+
+
+def test_tool_description_leaves_room_for_the_connection_description():
+    def description_with(data_source_desc: str) -> str:
+        tool = DbtCodeTool(
+            db=mock.Mock(),
+            sql_tool_context=tool_context(data_source_desc=data_source_desc),
+            prompt_metadata=mock.Mock(),
+            chat_metadata=mock.Mock(),
+        )
+        (function_tool,) = asyncio.run(tool.get_tools())
+        # Raises when the description is over the limit of the OpenAI models
+        function_tool.metadata.to_openai_tool()
+        return function_tool.metadata.description
+
+    # A connection description of a realistic length is given whole
+    realistic = ("Claims, eligibility and pharmacy data of a health plan, built by The Tuva Project. " * 4)[:300]
+    assert description_with(realistic).endswith("connection: " + realistic.strip())
+    # The connection's description has no length limit, and a long one is cut to fit
+    description = description_with("claims " * 10_000)
+    assert len(description) <= MAX_TOOL_DESCRIPTION_CHARS
+    assert description.endswith("claims claims...")
 
 
 def test_tool_returns_the_code_file_materialization_and_upstreams(tuva):

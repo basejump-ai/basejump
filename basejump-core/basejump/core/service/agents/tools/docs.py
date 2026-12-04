@@ -12,7 +12,7 @@ from basejump.core.models import schemas as sch
 from basejump.core.models.ai.catalog import AICatalog
 from basejump.core.service.agents.message import ChatMessageHandler
 from basejump.core.service.agents.tools import utils as tool_utils
-from basejump.core.service.agents.tools.base import BaseTool
+from basejump.core.service.agents.tools.base import BaseTool, describe_tool
 
 SCORE_THRESHOLD = 0.3
 TOP_K = 8
@@ -48,11 +48,13 @@ class DocsTool(BaseTool):
         tool_metadata = create_tool_metadata(
             fn=func,
             name=constants.get_docs_tool_nm(db_id=self.db_id),
-            description="""This tool returns additional information \
+            description=describe_tool(
+                """This tool returns additional information \
 about the type of information available in the database based on your prompt. \
 This can be useful for supplemental information beyond table and column definitions such as \
 definitions of values not found in the database metadata, or meaning of specific terms unique \
-to the organization in charge of the database.""",
+to the organization in charge of the database."""
+            ),
         )
         tool = FunctionTool.from_defaults(fn=func, async_fn=func, tool_metadata=tool_metadata)
         return tool

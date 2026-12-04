@@ -37,7 +37,7 @@ from basejump.core.models.prompts import (
     retrieved_sql_tables_prompt,
 )
 from basejump.core.service.agents.tools import utils as tool_utils
-from basejump.core.service.agents.tools.base import BaseTool
+from basejump.core.service.agents.tools.base import BaseTool, describe_tool
 from basejump.core.service.agents.tools.sql import table_catalog
 from basejump.core.service.agents.tools.sql.table_catalog import (
     CatalogTable,
@@ -154,9 +154,8 @@ vector_db_uuid: {str(vector_db_uuid)}
             description=f"""This tool returns a list of database tables that are relevant \
 to your prompt that can be used in SQL queries. Use it first for a quick lookup: it searches the tables by meaning \
 and returns the columns of the best matches. If a table you need is not returned, use {list_tables_nm} or \
-{search_tables_nm} to find it and {table_schemas_nm} to get its columns. \
-Here is a description of the SQL database connection: """
-            + self.client_conn_params.data_source_desc,
+{search_tables_nm} to find it and {table_schemas_nm} to get its columns.""",
+            data_source_desc=self.client_conn_params.data_source_desc,
         )
         list_tables_tool = self.make_tool(
             func=self.list_tables,
@@ -192,10 +191,12 @@ tables have, shown once for the tables that share them, and says which tables ha
         return [sql_tool, list_tables_tool, search_tables_tool, table_schemas_tool]
 
     @staticmethod
-    def make_tool(func: Callable, name: str, description: str) -> FunctionTool:
+    def make_tool(func: Callable, name: str, description: str, data_source_desc: Optional[str] = None) -> FunctionTool:
         if func.__name__ not in name:
             raise errors.InvariantViolation(f"Tool name {name} should contain the function name {func.__name__}")
-        tool_metadata = create_tool_metadata(fn=func, name=name, description=description)
+        tool_metadata = create_tool_metadata(
+            fn=func, name=name, description=describe_tool(description, data_source_desc=data_source_desc)
+        )
         return FunctionTool.from_defaults(fn=func, async_fn=func, tool_metadata=tool_metadata)
 
     async def setup_sql_table_vector_index(self, vector_id: int, client_id: int) -> VectorStoreIndex:
