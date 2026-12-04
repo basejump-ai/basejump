@@ -17,7 +17,8 @@ the outer loop, the dbt runs, the feedback and the scoring.
      fallback cuts the entries out of yml files that do not parse). Also the file tree, `dbt_project.yml`, sources,
      macro signatures, and the models and sources the manifest knows (project and packages).
    - The baseline build: in a scratch copy, `dbt seed` when the project has seed files, then `dbt run`, disabling
-     every model that refs a model that does not exist until the project compiles. The resulting database,
+     every model (of the project or a package) or exposure that refs a node that does not exist until the project
+     compiles. The resulting database,
      `built/<file>.duckdb`, is the starting database of both arms, and the per-model outcome (built, failed with its
      error, skipped, left out) is in the brief of both arms.
 2. **Harness preparation** (harness arm only): `built/<file>.duckdb` is copied into the Postgres database
@@ -182,7 +183,8 @@ Scoring and data:
 - Nine tasks already pass with the untouched starting database.
 - playbook002's gold sums the linear attribution columns although its yml describes forty-twenty-forty attribution.
 - About ten projects are broken as shipped (missing data or macros, DuckDB version issues); five never parse (yml
-  syntax errors) until the solver fixes the yml; gitcoin001 has no database at all; tpch002's database lacks most of
+  syntax errors) until the solver fixes the yml; gitcoin001 has no database at all, so Basejump refuses to register it
+  (no schema) and its harness line records an exception (it has no gold either); tpch002's database lacks most of
   its source tables.
 - `run_sql` in the harness checks queries with sql-ground; until the ORDER BY fix is released, it rejects some ORDER BY
   clauses on joined columns.

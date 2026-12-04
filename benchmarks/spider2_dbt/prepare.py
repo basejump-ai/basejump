@@ -200,7 +200,7 @@ def run_summary(project: Path, output: str, timed_out: bool = False) -> dict:
     """The per-model outcome of the last dbt command, from target/run_results.json (deleted before each run).
 
     When dbt fails before running models (parse or compile errors of the whole project), there are no run results and
-    the error lines of its output are kept instead.
+    its output from "Encountered an error" on is kept instead (warnings and timestamps removed).
     """
     results_file = project / "target" / "run_results.json"
     summary: dict = {"ok": [], "error": {}, "skipped": [], "fatal": None, "timed_out": timed_out}
@@ -218,14 +218,13 @@ def run_summary(project: Path, output: str, timed_out: bool = False) -> dict:
             else:
                 summary["error"][name] = " ".join((result.get("message") or status or "").split())
     else:
-        keep = [
-            line
-            for line in output.splitlines()
-            if re.search(r"error|Error|ERROR|not found|Could not|depends on|disabled", line)
-        ]
-        summary["fatal"] = "\n".join(re.sub(r"^\S*\d\d:\d\d:\d\d\s+", "", line) for line in keep[:40])[-4000:] or (
-            "dbt timed out" if timed_out else output[-2000:]
-        )
+        lines = [re.sub(r"^\S*\d\d:\d\d:\d\d\s+", "", line) for line in output.splitlines()]
+        start = next((i for i, line in enumerate(lines) if line.startswith("Encountered an error")), None)
+        if start is None:
+            keep = [line for line in lines if re.search(r"error|Error|ERROR|not found|Could not", line)]
+        else:
+            keep = [line for line in lines[start:] if line.strip() and "[WARNING]" not in line]
+        summary["fatal"] = "\n".join(keep[:60])[:4000] or ("dbt timed out" if timed_out else output[-2000:])
     return summary
 
 
@@ -259,11 +258,23 @@ async def baseline_build(project: Path, scratch: Path, has_seeds: bool, timeout:
     output = ""
     for _ in range(MAX_DISABLE_ROUNDS):
         summary, output = await dbt_run(scratch, timeout)
-        m = re.search(r"Model '[^']+' \(([^)]+\.sql)\) depends on a node named '([^']+)'", output)
-        if summary["fatal"] is None or not m or not (scratch / m.group(1)).exists():
+        # A model (of the project or of a package) or an exposure that depends on a node that does not exist: disable
+        # its file (an exposure's whole yml file) and run again
+        m = re.search(
+            r"(?:Model|Exposure|Metric|Snapshot|Analysis) '(\w+)\.([\w]+)\.[^']+' \(([^)]+)\) depends on a node named "
+            r"'([^']+)'",
+            output,
+        )
+        if summary["fatal"] is None or not m:
             break
-        (scratch / m.group(1)).rename(scratch / (m.group(1) + ".disabled"))
-        build["disabled"].append({"file": m.group(1), "needs": m.group(2)})
+        package_dir = scratch / "dbt_packages" / m.group(2)
+        path = scratch / m.group(3)
+        if not path.exists() and (package_dir / m.group(3)).exists():
+            path = package_dir / m.group(3)
+        if not path.exists():
+            break
+        path.rename(path.with_name(path.name + ".disabled"))
+        build["disabled"].append({"file": str(path.relative_to(scratch)), "needs": m.group(4)})
     build["run"] = summary
     (scratch / "build.log").write_text(output)
     return build
