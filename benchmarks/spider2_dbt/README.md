@@ -188,7 +188,11 @@ Known limitations: skipped models are not checked; a solver model that compiles 
 checked against the table that failed to build (absent, or an older build); suppression is per task and type, so
 one false `unknown_value` in the project silences value checks of the solver's models in that task; a correct filter
 on a value the sample data lacks is fed back (the solver is told only that the value is absent) and can lead the
-model to change a correct filter.
+model to change a correct filter. sql-ground gaps that show here: a DuckDB file path read as a table
+(`from 'data/nba/nba_elo.csv'`) is an `unknown_table` (nba001's calibration suppresses that type); `LATERAL` subquery
+columns are untraceable (`unresolved_column`); and an `unknown_table`'s suggestions do not offer the table of the
+same name in another schema (apple_store001: `main.apple_store_country_codes` for
+`main_apple_store_source.apple_store_country_codes`), which DuckDB's own error does.
 
 ## Patches to basejump-core
 
