@@ -33,6 +33,7 @@ from basejump.core.models import constants, enums, errors
 from basejump.core.models import schemas as sch
 from basejump.core.models.ai.catalog import AICatalog
 from basejump.core.service.agents import utils as agent_utils
+from basejump.core.service.agents.tools.base import MAX_TOOL_DESCRIPTION_CHARS
 from basejump.core.service.agents.tools.sql import retriever, table_catalog
 from basejump.core.service.agents.tools.sql.retriever import TableRetrieverTool
 from basejump.core.service.agents.tools.sql.table_catalog import (
@@ -1396,6 +1397,29 @@ async def test_get_tools_returns_the_four_table_tools(monkeypatch):
     assert str(tools[0].metadata.description).endswith(
         "Here is a description of the SQL database connection: The shop."
     )
+
+
+async def test_table_tool_descriptions_are_within_the_limit_whatever_the_connection_description(monkeypatch):
+    async def tools_with(data_source_desc: str):
+        harness = ToolsHarness(monkeypatch)
+        harness.tool.client_conn_params.data_source_desc = data_source_desc
+        tools = await harness.tool.get_tools()
+        for tool in tools:
+            # Raises when the description is over the limit of the OpenAI models
+            tool.metadata.to_openai_tool()
+            assert len(str(tool.metadata.description)) <= MAX_TOOL_DESCRIPTION_CHARS
+        return tools
+
+    # A connection description of a realistic length is given whole
+    realistic = ("Orders, customers, products and payments of an online shop, loaded nightly. " * 4)[:300]
+    tools = await tools_with(realistic)
+    assert str(tools[0].metadata.description).endswith("connection: " + realistic.strip())
+    # The connection's description has no length limit, and a long one is cut to fit
+    tools = await tools_with("orders " * 10_000)
+    assert str(tools[0].metadata.description).endswith("orders orders...")
+    # Without one, the description doesn't announce it
+    tools = await tools_with("")
+    assert "description of the SQL database connection" not in str(tools[0].metadata.description)
 
 
 async def test_only_one_tool_name_starts_with_the_prefix_of_get_sql_tables(monkeypatch):
