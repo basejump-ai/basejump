@@ -232,6 +232,7 @@ def sql_tool() -> SQLRunnerTool:
     tool.provided_sample_vals = False
     tool.select_sample_values = False
     tool.verbose = False
+    tool.sql_checks = enums.SQLChecks.FULL
     tool.llm = SimpleNamespace()  # type: ignore[assignment]
     tool.chat_metadata = SimpleNamespace(semcache_response=None)  # type: ignore[assignment]
     tool.check_strict_mode = lambda: None  # type: ignore[method-assign]
@@ -337,6 +338,117 @@ def test_semantic_cache_response_differing_only_in_its_where_clause_stays_verifi
     assert semcache_response.verified is True
     asyncio.run(tool._check_semantic_cache("SELECT id FROM sales_nw.customers WHERE state = 'CA'"))
     assert semcache_response.verified is False
+
+
+# The checks option
+
+HALLUCINATED = "SELECT * FROM sales_nw.orders_typo WHERE region = 'Cal'"
+
+
+def failing_check(sql_query):
+    raise AssertionError("The table and column check must not run")
+
+
+def tool_with_checks(sql_checks: enums.SQLChecks) -> SQLRunnerTool:
+    tool = sql_tool()
+    tool.sql_checks = sql_checks
+    return tool
+
+
+def test_without_checks_the_query_runs_as_written():
+    tool = tool_with_checks(enums.SQLChecks.NONE)
+    tool.guardrails.check = failing_check  # type: ignore[method-assign]
+    msg, calls = run_tool(tool, HALLUCINATED, filter_feedback="Fix the filter")
+    assert msg == "ran"
+    # No filter value check either
+    assert calls == [("run", HALLUCINATED)]
+
+
+def test_without_checks_names_are_not_quoted():
+    sql_query = "SELECT customercode FROM sales_nw.customers"
+    _, calls = run_tool(tool_with_checks(enums.SQLChecks.NONE), sql_query)
+    assert calls == [("run", sql_query)]
+
+
+def test_without_checks_strict_mode_still_stops_a_member():
+    tool = tool_with_checks(enums.SQLChecks.NONE)
+    del tool.check_strict_mode  # the real one
+    tool.prompt_metadata = SimpleNamespace(user_role=enums.UserRoles.MEMBER.value)  # type: ignore[assignment]
+    tool.chat_metadata = SimpleNamespace(  # type: ignore[assignment]
+        semcache_response=None, verify_mode=enums.VerifyMode.STRICT
+    )
+    with pytest.raises(errors.StrictModeFlagged):
+        run_tool(tool, "SELECT name FROM sales_nw.customers")
+
+
+def test_without_checks_only_read_only_queries_run():
+    msg, calls = run_tool(tool_with_checks(enums.SQLChecks.NONE), "DELETE FROM sales_nw.customers")
+    assert msg.startswith("Only a single read-only query can be run")
+    assert calls == []
+
+
+def test_without_checks_the_repeated_query_guard_still_applies():
+    tool = tool_with_checks(enums.SQLChecks.NONE)
+    for _ in range(1 + STUCK_IN_LOOP_MAX_CT):
+        assert run_tool(tool, HALLUCINATED)[0] == "ran"
+    with pytest.raises(Exception, match="Reached max iterations."):
+        run_tool(tool, HALLUCINATED)
+
+
+@pytest.mark.parametrize("sql_checks", [enums.SQLChecks.SQL_GROUND, enums.SQLChecks.FULL])
+def test_sql_ground_checks_run_in_both_modes_that_check(sql_checks):
+    msg, calls = run_tool(tool_with_checks(sql_checks), HALLUCINATED)
+    assert msg.startswith("The SQL query has 2 problems.")
+    assert calls == []
+    tool = tool_with_checks(sql_checks)
+    msg, calls = run_tool(tool, "SELECT name FROM sales_nw.customers WHERE state = 'Cal'", "Fix the filter")
+    assert msg == "Fix the filter"
+    # The corrected SQL of the table and column check is what runs
+    msg, calls = run_tool(tool, "SELECT customercode FROM sales_nw.customers")
+    assert calls[-1] == ("run", 'SELECT "CustomerCode" FROM sales_nw.customers')
+
+
+@pytest.mark.parametrize("sql_checks", [enums.SQLChecks.SQL_GROUND, enums.SQLChecks.FULL])
+def test_sample_values_are_only_offered_with_full_checks(sql_checks):
+    tool = tool_with_checks(sql_checks)
+    tool.select_sample_values = True
+    tool.client_conn_params = SimpleNamespace()  # type: ignore[assignment]
+
+    async def verify_filter_values(sql_query, before_fetch=None):
+        raise errors.UnverifiedColumns("Column verification failed")
+
+    class FakeSampler:
+        def __init__(self, sqlglot_dialect, conn_params):
+            pass
+
+        async def get_where_clause_sample_values(self, sql_query):
+            return "Column: sales_nw.customers.state\n    Values: CA, NY"
+
+    async def run_ai_sql_query(sql_query):
+        return "ran"
+
+    tool.guardrails.verify_filter_values = verify_filter_values  # type: ignore[method-assign]
+    tool.run_ai_sql_query = run_ai_sql_query  # type: ignore[method-assign]
+    with mock.patch("basejump.core.service.agents.tools.sql.runner.SQLSampler", FakeSampler):
+        msg = asyncio.run(tool.run_sql("SELECT name FROM sales_nw.customers WHERE state = 'Cal'"))
+    if sql_checks is enums.SQLChecks.FULL:
+        assert "Values: CA, NY" in msg
+    else:
+        assert msg == "ran"
+
+
+@pytest.mark.parametrize("sql_checks", list(enums.SQLChecks))
+def test_the_rewrite_hint_on_a_database_error_is_only_given_with_full_checks(sql_checks):
+    tool = tool_with_checks(sql_checks)
+    tool.db = SimpleNamespace(rollback=mock.AsyncMock())  # type: ignore[assignment]
+
+    async def run_ai_sql_query(sql_query):
+        raise RuntimeError('column "nme" does not exist')
+
+    tool.run_ai_sql_query = run_ai_sql_query  # type: ignore[method-assign]
+    msg = asyncio.run(tool._run_sql("SELECT nme FROM sales_nw.customers"))
+    assert 'column "nme" does not exist' in msg
+    assert ("Let's verify step by step" in msg) is (sql_checks is enums.SQLChecks.FULL)
 
 
 # Query similarity

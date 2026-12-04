@@ -48,6 +48,7 @@ class SQLRunnerTool(BaseTool):
         chat_metadata: sch.ChatMetadata,
         select_sample_values: bool = False,
         use_docs: bool = False,
+        sql_checks: enums.SQLChecks = enums.SQLChecks.FULL,
     ):
         # Set passed variables
         self.db = db
@@ -65,6 +66,7 @@ class SQLRunnerTool(BaseTool):
         self.prompt_metadata = prompt_metadata
         self.query_result = query_result
         self.use_docs = use_docs
+        self.sql_checks = sql_checks
 
         # Set variables
         self.sqlglot_dialect = enums.DB_TYPE_TO_SQLGLOT_DIALECT_LKUP[self.client_conn_params.database_type]
@@ -206,16 +208,33 @@ After reviewing, run this tool again to run your original or updated SQL query."
         await handler.send_api_message()
 
     async def _verify_sql_query(self, sql_query: str) -> Optional[str]:
+        """Return feedback for the LLM instead of running the query, or None to run it.
+
+        The accuracy checks are the ones self.sql_checks selects. Strict verify mode and the repeated-query guard
+        apply in every mode.
+        """
         # Check for hallucinations
-        msg = await self._check_hallucinations(sql_query)
-        if msg:
-            return msg
+        self.checked_sql_query = None
+        if self.sql_checks is not enums.SQLChecks.NONE:
+            msg = await self._check_hallucinations(sql_query)
+            if msg:
+                return msg
         await tool_utils.update_llm_tokens(llm=self.llm, max_tokens=2000)
 
         # Check if SQL query has been previously used
         await self._check_prior_sql(sql_query)
 
         # Verify the where clause
+        if self.sql_checks is not enums.SQLChecks.NONE:
+            msg = await self._check_filter_values(sql_query)
+            if msg:
+                return msg
+
+        # Check semantic cache response
+        await self._check_semantic_cache(sql_query)
+        return None
+
+    async def _check_filter_values(self, sql_query: str) -> Optional[str]:
         logger.info("Verifying column values")
         try:
             llm_feedback = await self.guardrails.verify_filter_values(
@@ -228,13 +247,10 @@ After reviewing, run this tool again to run your original or updated SQL query."
                 return llm_feedback
         except errors.UnverifiedColumns as e:
             logger.error(str(e))
-            msg = await self._handle_unverified_columns(sql_query)
-            if msg:
-                return msg
+            if self.sql_checks is enums.SQLChecks.FULL:
+                return await self._handle_unverified_columns(sql_query)
+            return None
         logger.info("Column filter values successfully verified")
-
-        # Check semantic cache response
-        await self._check_semantic_cache(sql_query)
         return None
 
     def _check_read_only(self, sql_query: str) -> Optional[str]:
@@ -281,7 +297,10 @@ After reviewing, run this tool again to run your original or updated SQL query."
 Connection timed out. Please try again."""
                 raise sch.SQLTimeoutError(error_msg)
             # HACK: trimming error response instead of counting tokens
-            msg = f"Error running SQL query. Let's verify step by step. Try rewriting your SQL query using only the tables in the provided context. Here was the error: {str(e)[0:4000]}"  # noqa
+            if self.sql_checks is enums.SQLChecks.FULL:
+                msg = f"Error running SQL query. Let's verify step by step. Try rewriting your SQL query using only the tables in the provided context. Here was the error: {str(e)[0:4000]}"  # noqa
+            else:
+                msg = f"Error running SQL query. Here was the error: {str(e)[0:4000]}"
             logger.error(msg)
             await self.db.rollback()
             return msg

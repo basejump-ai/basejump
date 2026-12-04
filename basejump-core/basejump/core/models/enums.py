@@ -126,6 +126,18 @@ class VerifyMode(StrEnum):
     EXPLORE = "EXPLORE"
 
 
+class SQLChecks(StrEnum):
+    """The accuracy checks the SQL tool applies to the agent's queries before running them.
+
+    The read-only check, strict verify mode, the query length limit, timeouts and the repeated-query guard are
+    safety and policy, not accuracy, and apply in every mode.
+    """
+
+    NONE = "NONE"  # Run the query as the model wrote it
+    SQL_GROUND = "SQL_GROUND"  # sql-ground's table and column check and its filter value check
+    FULL = "FULL"  # sql-ground and the other accuracy helpers
+
+
 class MessageType(StrEnum):
     """Webhook response type"""
 
