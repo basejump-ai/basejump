@@ -46,6 +46,9 @@ async def refresh_result(
     initial_prompt = await crud_chat.get_initial_prompt_for_result(db=db, result_uuid=result.result_uuid)
     if not initial_prompt:
         raise errors.NotFoundError(f"Missing chat history: no initial prompt found for result {result.result_uuid}")
+    # Re-runs a stored query with the read-only protection on, whatever the agent that first ran it was allowed:
+    # a refresh must never repeat a change to the data. A stored statement that is not a read-only query is
+    # rejected with errors.ReadOnlySQLError before the database is connected to.
     async with query.ClientQueryRecorder(
         client_conn_params=conn_db.conn_params,
         sql_query=result.sql_query,
@@ -56,6 +59,9 @@ async def refresh_result(
         callback_manager=callback_manager,
     ) as query_recorder:
         query_result = await query_recorder.astore_query_result()
+    if not isinstance(query_result, sch.QueryResult):
+        # A read-only query always returns rows
+        raise errors.InvariantViolation(f"Expected a QueryResult, got {type(query_result)}")
     # Update record
     # TODO: Update this to use schemas instead
     # HACK: Fix this

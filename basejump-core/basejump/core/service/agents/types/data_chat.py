@@ -42,6 +42,9 @@ class DataChatAgent(ChatAgent):
     An AI Agent used for chatting with data in relational or unstructured formats
     """
 
+    # What the agent's SQL may do on the client databases; read-only unless the calling code passes otherwise
+    sql_access: enums.SQLAccess = enums.SQLAccess.READ_ONLY
+
     def __init__(
         self,
         db_conn_params: sch.SQLDBSchema,
@@ -60,7 +63,18 @@ class DataChatAgent(ChatAgent):
         use_docs_tool: bool = False,
         use_sql_examples: bool = True,
         sql_checks: enums.SQLChecks = enums.SQLChecks.FULL,
+        sql_access: enums.SQLAccess = enums.SQLAccess.READ_ONLY,
     ):
+        """sql_access is what the agent's SQL may do on the client databases. Leave it at READ_ONLY unless the
+        connections' database users only have the privileges the agent should use: UNRESTRICTED lets the agent run
+        any single statement those users may run, and commits it. See enums.SQLAccess."""
+        if not isinstance(sql_access, enums.SQLAccess):
+            raise TypeError(f"sql_access must be an enums.SQLAccess member, not {sql_access!r}")
+        if sql_access is enums.SQLAccess.UNRESTRICTED:
+            logger.warning(
+                "The data agent was built with the read-only protection off (SQLAccess.UNRESTRICTED): it can change "
+                "or delete data with whatever rights the database user of each connection has"
+            )
         if memory and chat_history:
             logger.warning(
                 """Both 'memory' and 'chat_history' were provided. The 'chat_history' parameter \
@@ -91,6 +105,7 @@ will be ignored; using memory's chat history instead."""
         self.use_semantic_cache = use_semantic_cache
         self.use_sql_examples = use_sql_examples
         self.sql_checks = sql_checks
+        self.sql_access = sql_access
         self.conn_id = conn_id
         self.use_docs_tool = use_docs_tool
         if self.verbose:
@@ -154,6 +169,7 @@ will be ignored; using memory's chat history instead."""
                 query_result=self.memory.query_result,
                 use_docs=self.use_docs_tool,
                 sql_checks=self.sql_checks,
+                sql_access=self.sql_access,
             )
             tools += await self._sql_tool.get_tools()
             if sql_tool_context.db_id in dbt_code_db_ids:
@@ -300,7 +316,7 @@ will be ignored; using memory's chat history instead."""
                 self.prompt_metadata.prompt_id = prompt_hist.prompt_id
         return message_pair
 
-    async def _get_cached_response(self, semcache_response: sch.SemCacheResponse) -> sch.MessagePair:
+    async def _get_cached_response(self, semcache_response: sch.SemCacheResponse) -> Optional[sch.MessagePair]:
         # Get query result
         result = await crud_result.get_result(db=self.db, result_uuid=uuid.UUID(semcache_response.result_uuid))
         visual_result = await crud_result.get_visual_result_from_result(db=self.db, result_id=result.result_id)
@@ -329,16 +345,22 @@ will be ignored; using memory's chat history instead."""
         else:
             # Refresh the results
             client_user = sch.ClientUserInfo.model_validate(self.prompt_metadata)
-            query_result = await refresh_results(
-                db=self.db,
-                llm=self.llm,
-                result=result,
-                result_store=self.result_store,
-                service_context=self.service_context,
-                client_user=client_user,
-                visual_result=visual_result,
-                callback_manager=self.prompt_metadata.callback_manager,
-            )
+            try:
+                query_result = await refresh_results(
+                    db=self.db,
+                    llm=self.llm,
+                    result=result,
+                    result_store=self.result_store,
+                    service_context=self.service_context,
+                    client_user=client_user,
+                    visual_result=visual_result,
+                    callback_manager=self.prompt_metadata.callback_manager,
+                )
+            except errors.ReadOnlySQLError as e:
+                # Refreshes only re-run read-only queries, even for an agent allowed to change data, so a stored
+                # statement that changes data is never repeated: answer the question without the cache instead
+                logger.warning("Not refreshing the cached result, its SQL is not a read-only query: %s", str(e))
+                return None
             if not query_result.message_query_result:
                 raise errors.InvariantViolation("Need query result")
             self.memory.query_result = query_result.message_query_result

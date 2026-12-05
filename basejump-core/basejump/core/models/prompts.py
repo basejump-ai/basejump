@@ -204,6 +204,17 @@ to change any of them. Also advise the user to check the spelling. \
 Finally, they then can try re-phrasing the prompt."""
 
 
+def get_sql_statement_prompt(statement_result: sch.StatementResult) -> str:
+    """The message for the LLM after a statement that returned no rows ran, with the read-only protection off"""
+    if statement_result.rows_affected is None:
+        affected = "The database did not report how many rows it affected."
+    else:
+        plural = "" if statement_result.rows_affected == 1 else "s"
+        affected = f"It affected {statement_result.rows_affected} row{plural}."
+    return f"""The SQL statement ran and was committed. It returned no rows. {affected} \
+Tell the user what the statement changed. There is no result to show or chart for it."""
+
+
 # TODO: Let the AI know how many attempts it has remaining
 def get_sql_result_prompt(db_id: int, conn_id: int, query_result: sch.QueryResult, use_docs: bool = False):
     sql_tbl_tool_nm = constants.get_sql_tables_tool_nm(conn_id=conn_id)

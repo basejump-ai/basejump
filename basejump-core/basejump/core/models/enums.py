@@ -129,13 +129,26 @@ class VerifyMode(StrEnum):
 class SQLChecks(StrEnum):
     """The accuracy checks the SQL tool applies to the agent's queries before running them.
 
-    The read-only check, strict verify mode, the query length limit, timeouts and the repeated-query guard are
-    safety and policy, not accuracy, and apply in every mode.
+    The read-only check (see SQLAccess), strict verify mode, the query length limit, timeouts and the repeated-query
+    guard are safety and policy, not accuracy, and apply in every mode.
     """
 
     NONE = "NONE"  # Run the query as the model wrote it
     SQL_GROUND = "SQL_GROUND"  # sql-ground's table and column check and its filter value check
     FULL = "FULL"  # sql-ground and the other accuracy helpers
+
+
+class SQLAccess(StrEnum):
+    """What the agent's SQL may do on a client database. READ_ONLY is the default everywhere.
+
+    UNRESTRICTED turns the read-only protection off: the agent may then run any single statement the connection's
+    database user is allowed to run (INSERT, UPDATE, DELETE, DDL, GRANT, procedure calls), and a statement that
+    succeeds is committed. The only control left on what it changes is that user's privileges. It can only be set by
+    the code that builds the agent, never by the model or a prompt.
+    """
+
+    READ_ONLY = "READ_ONLY"  # One read-only query per call (the default)
+    UNRESTRICTED = "UNRESTRICTED"  # One statement of any kind per call, committed when it succeeds
 
 
 class MessageType(StrEnum):

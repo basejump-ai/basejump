@@ -16,7 +16,7 @@ from basejump.core.database.manager import TableManager
 from basejump.core.database.result import store
 from basejump.core.models import constants, enums, errors
 from basejump.core.models import schemas as sch
-from basejump.core.models.prompts import get_sql_result_prompt
+from basejump.core.models.prompts import get_sql_result_prompt, get_sql_statement_prompt
 from basejump.core.service.agents.message import ChatMessageHandler
 from basejump.core.service.agents.tools import utils as tool_utils
 from basejump.core.service.agents.tools.base import BaseTool, describe_tool
@@ -30,11 +30,23 @@ logger = set_logging(handler_option="stream", name=__name__)
 # 1 + STUCK_IN_LOOP_MAX_CT times in a row
 STUCK_IN_LOOP_MAX_CT = 3
 
+RUN_SQL_DESCRIPTION = "Run this function to execute a SQL query"
+# With the read-only protection off the model is told what the tool will now do, since the default description and
+# the read-only rejection message are what kept it to reading
+RUN_SQL_UNRESTRICTED_DESCRIPTION = (
+    "Run this function to execute one SQL statement. Queries and statements that change data or the schema are "
+    "allowed. A statement that succeeds is committed and cannot be undone, so only change data when the user asked "
+    "for that change. Send one statement per call."
+)
+
 
 class SQLRunnerTool(BaseTool):
     # The last query that passed the checks, and the query to run for it: the same query, with the names the
     # database only finds spelled exactly quoted
     checked_sql_query: Optional[tuple[str, str]] = None
+    # What the agent's SQL may do on the client database (see enums.SQLAccess). Set only by the code that builds the
+    # tool: run_sql takes nothing but the SQL, so the model cannot change it.
+    sql_access: enums.SQLAccess = enums.SQLAccess.READ_ONLY
 
     def __init__(
         self,
@@ -49,7 +61,10 @@ class SQLRunnerTool(BaseTool):
         select_sample_values: bool = False,
         use_docs: bool = False,
         sql_checks: enums.SQLChecks = enums.SQLChecks.FULL,
+        sql_access: enums.SQLAccess = enums.SQLAccess.READ_ONLY,
     ):
+        if not isinstance(sql_access, enums.SQLAccess):
+            raise TypeError(f"sql_access must be an enums.SQLAccess member, not {sql_access!r}")
         # Set passed variables
         self.db = db
         self.service_context = sql_tool_context.service_context
@@ -67,6 +82,7 @@ class SQLRunnerTool(BaseTool):
         self.query_result = query_result
         self.use_docs = use_docs
         self.sql_checks = sql_checks
+        self.sql_access = sql_access
 
         # Set variables
         self.sqlglot_dialect = enums.DB_TYPE_TO_SQLGLOT_DIALECT_LKUP[self.client_conn_params.database_type]
@@ -93,7 +109,11 @@ class SQLRunnerTool(BaseTool):
         tool_metadata = create_tool_metadata(
             fn=func,
             name=name,
-            description=describe_tool("Run this function to execute a SQL query"),
+            description=describe_tool(
+                RUN_SQL_UNRESTRICTED_DESCRIPTION
+                if self.sql_access is enums.SQLAccess.UNRESTRICTED
+                else RUN_SQL_DESCRIPTION
+            ),
         )
         sql_exec_tool = FunctionTool.from_defaults(fn=func, async_fn=func, tool_metadata=tool_metadata)
 
@@ -207,15 +227,30 @@ After reviewing, run this tool again to run your original or updated SQL query."
         )
         await handler.send_api_message()
 
+    def _is_query(self, sql_query: str) -> bool:
+        """Whether the accuracy checks can analyse the SQL: true for every SQL that reaches them with the read-only
+        protection on. With it off, a statement that is not a read-only query (an INSERT, UPDATE, DELETE, DDL) is one
+        sql-ground cannot analyse, so its checks are skipped instead of rejecting every such statement."""
+        if self.sql_access is enums.SQLAccess.READ_ONLY:
+            return True
+        try:
+            rendered_sql_query = TableManager.render_query_jinja(jinja_str=sql_query, schemas=self.schemas)
+        except Exception:
+            return False
+        return read_only.is_read_only_sql(sql_query=rendered_sql_query, sqlglot_dialect=self.sqlglot_dialect)
+
     async def _verify_sql_query(self, sql_query: str) -> Optional[str]:
         """Return feedback for the LLM instead of running the query, or None to run it.
 
-        The accuracy checks are the ones self.sql_checks selects. Strict verify mode and the repeated-query guard
-        apply in every mode.
+        The accuracy checks are the ones self.sql_checks selects, for SQL they can analyse (see _is_query). Strict
+        verify mode and the repeated-query guard apply in every mode.
         """
         # Check for hallucinations
         self.checked_sql_query = None
-        if self.sql_checks is not enums.SQLChecks.NONE:
+        run_checks = self.sql_checks is not enums.SQLChecks.NONE and self._is_query(sql_query)
+        if self.sql_checks is not enums.SQLChecks.NONE and not run_checks:
+            logger.info("Skipping the accuracy checks: they only analyse queries and this statement is not one")
+        if run_checks:
             msg = await self._check_hallucinations(sql_query)
             if msg:
                 return msg
@@ -225,7 +260,7 @@ After reviewing, run this tool again to run your original or updated SQL query."
         await self._check_prior_sql(sql_query)
 
         # Verify the where clause
-        if self.sql_checks is not enums.SQLChecks.NONE:
+        if run_checks:
             msg = await self._check_filter_values(sql_query)
             if msg:
                 return msg
@@ -254,7 +289,8 @@ After reviewing, run this tool again to run your original or updated SQL query."
         return None
 
     def _check_read_only(self, sql_query: str) -> Optional[str]:
-        """Return a message for the LLM if the SQL, once its jinja is rendered, is not a single read-only query.
+        """Return a message for the LLM if the SQL, once its jinja is rendered, is not a single read-only query (or,
+        with the read-only protection turned off, a single statement), or is too long.
 
         ClientQueryRunner enforces the same check before anything is run, so this is not the only guard. Running
         it first keeps the SQL checks from running their own queries for SQL that will be rejected anyway.
@@ -266,7 +302,9 @@ After reviewing, run this tool again to run your original or updated SQL query."
             logger.warning("Could not render the SQL query jinja before the read-only check: %s", str(e))
             return None
         try:
-            read_only.ensure_read_only_sql(sql_query=rendered_sql_query, sqlglot_dialect=self.sqlglot_dialect)
+            read_only.ensure_allowed_sql(
+                sql_query=rendered_sql_query, sqlglot_dialect=self.sqlglot_dialect, sql_access=self.sql_access
+            )
         except errors.ReadOnlySQLError as e:
             logger.error("Rejected SQL query that is not read-only: %s", str(e))
             return str(e)
@@ -360,6 +398,7 @@ Connection timed out. Please try again."""
             small_model_info=self.service_context.small_model_info,
             result_store=self.result_store,
             callback_manager=self.prompt_metadata.callback_manager,
+            sql_access=self.sql_access,
         ) as query_recorder:
             logger.info(running_query_msg)
             query_result = await query_recorder.astore_query_result()
@@ -372,6 +411,13 @@ Connection timed out. Please try again."""
         await handler.send_api_message()
         logger.info("Completed running the SQL query")
         # TODO: Consider creating a class with these result handling functions
+        if isinstance(query_result, sch.StatementResult):
+            # A statement that returned no rows, which only runs with the read-only protection off. Nothing was
+            # stored, so there is no result to save, preview or chart, and none from an earlier query is kept
+            new_values = sch.MessageQueryResult(sql_query=sql_query)
+            for field_name in new_values.__fields__:
+                setattr(self.query_result, field_name, getattr(new_values, field_name))
+            return get_sql_statement_prompt(statement_result=query_result)
         if not isinstance(query_result, sch.QueryResult):
             raise errors.InvariantViolation(f"Expected a QueryResult, got {type(query_result)}")
         query_result_str = get_sql_result_prompt(

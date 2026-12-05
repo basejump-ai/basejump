@@ -27,6 +27,7 @@ class SQLTool(BaseTool):
         select_sample_values: bool = False,
         use_docs: bool = False,
         sql_checks: enums.SQLChecks = enums.SQLChecks.FULL,
+        sql_access: enums.SQLAccess = enums.SQLAccess.READ_ONLY,
     ):
         # Set variables
         self.db = db
@@ -59,6 +60,7 @@ class SQLTool(BaseTool):
             query_result=self.query_result,
             use_docs=use_docs,
             sql_checks=sql_checks,
+            sql_access=sql_access,
         )
 
     async def get_tools(self):

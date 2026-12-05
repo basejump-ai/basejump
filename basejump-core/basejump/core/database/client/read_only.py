@@ -3,6 +3,9 @@
 The check parses the SQL with sqlglot and fails closed: anything that cannot be parsed, or that is not
 exactly one SELECT-style query with no write, DDL or session-changing node anywhere in its tree, is rejected.
 It is a static check of the SQL text and does not replace connecting with a read-only database role.
+
+The read-only protection can be turned off by the calling code (enums.SQLAccess.UNRESTRICTED, see
+ensure_allowed_sql). The length limit and the one-statement rule apply either way.
 """
 
 from typing import Optional
@@ -222,14 +225,20 @@ def _is_snowflake_nextval(node: exp.Expr) -> bool:
     return False
 
 
+def ensure_sql_length(sql_query: str) -> None:
+    """Raise errors.SQLQueryTooLongError, which is a ReadOnlySQLError, if sql_query is longer than
+    MAX_SQL_QUERY_CHARS. Applies whether or not the read-only protection is on."""
+    if len(sql_query) > MAX_SQL_QUERY_CHARS:
+        raise errors.SQLQueryTooLongError(length=len(sql_query), max_length=MAX_SQL_QUERY_CHARS)
+
+
 def ensure_read_only_sql(sql_query: str, sqlglot_dialect: str) -> exp.Expr:
     """Raise errors.ReadOnlySQLError unless sql_query is exactly one read-only query.
 
     A query longer than MAX_SQL_QUERY_CHARS raises errors.SQLQueryTooLongError, which is a ReadOnlySQLError, without
     being parsed. Returns the parsed query so callers can reuse it.
     """
-    if len(sql_query) > MAX_SQL_QUERY_CHARS:
-        raise errors.SQLQueryTooLongError(length=len(sql_query), max_length=MAX_SQL_QUERY_CHARS)
+    ensure_sql_length(sql_query=sql_query)
     _check_comments(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
     statements = _parse(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
     if not statements:
@@ -257,7 +266,79 @@ def ensure_read_only_sql(sql_query: str, sqlglot_dialect: str) -> exp.Expr:
 
 def ensure_read_only_client_sql(sql_query: str, database_type: Optional[enums.DatabaseType]) -> exp.Expr:
     """Raise errors.ReadOnlySQLError unless sql_query is exactly one read-only query for this database type."""
+    return ensure_allowed_client_sql(sql_query=sql_query, database_type=database_type)
+
+
+def ensure_single_statement_sql(sql_query: str, sqlglot_dialect: str) -> exp.Expr:
+    """Raise errors.SingleStatementSQLError unless sql_query is exactly one statement, of any kind.
+
+    The check used when the read-only protection is turned off. The length limit, the MySQL comment check (so the
+    statement that was counted is the one MySQL runs) and the one-statement rule still apply, and SQL that does not
+    parse is still rejected, since its statements cannot be counted. Transaction control that sqlglot recognises
+    (BEGIN, COMMIT, ROLLBACK) is rejected because each statement is committed or rolled back by the code that runs
+    it; this is best effort, and harmless where it misses, since each statement runs on a connection of its own. A
+    single statement can still run others itself, such as a procedure call or a Postgres DO block. Returns the
+    parsed statement.
+    """
+    ensure_sql_length(sql_query=sql_query)
+    try:
+        _check_comments(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
+        statements = _parse(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
+    except errors.ReadOnlySQLError as e:
+        raise errors.SingleStatementSQLError(e.reason) from e
+    if not statements:
+        raise errors.SingleStatementSQLError("No SQL statement was found.")
+    if len(statements) > 1:
+        raise errors.SingleStatementSQLError(f"Found {len(statements)} statements; only one statement can be run.")
+    statement = statements[0]
+    for node in statement.walk():
+        if isinstance(node, (exp.Transaction, exp.Commit, exp.Rollback)):
+            raise errors.SingleStatementSQLError(
+                f"Transaction control ({node.key.upper()}) is not allowed: each statement is committed when it "
+                "succeeds and rolled back when it fails."
+            )
+    return statement
+
+
+def _check_sql_access(sql_access: enums.SQLAccess) -> None:
+    # Only the enum member turns the protection off, so a truthy value, a bool or a string from a setting does not
+    if not isinstance(sql_access, enums.SQLAccess):
+        raise TypeError(f"sql_access must be an enums.SQLAccess member, not {sql_access!r}")
+
+
+def ensure_allowed_sql(
+    sql_query: str, sqlglot_dialect: str, sql_access: enums.SQLAccess = enums.SQLAccess.READ_ONLY
+) -> exp.Expr:
+    """Raise errors.ReadOnlySQLError unless sql_query may be run with this access.
+
+    READ_ONLY (the default) is ensure_read_only_sql. UNRESTRICTED is ensure_single_statement_sql, which raises
+    errors.SingleStatementSQLError, a ReadOnlySQLError. The length limit applies to both.
+    """
+    _check_sql_access(sql_access)
+    if sql_access is enums.SQLAccess.READ_ONLY:
+        return ensure_read_only_sql(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
+    return ensure_single_statement_sql(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
+
+
+def ensure_allowed_client_sql(
+    sql_query: str,
+    database_type: Optional[enums.DatabaseType],
+    sql_access: enums.SQLAccess = enums.SQLAccess.READ_ONLY,
+) -> exp.Expr:
+    """ensure_allowed_sql for this database type. A database type without a sqlglot dialect is rejected."""
+    _check_sql_access(sql_access)
     sqlglot_dialect = enums.DB_TYPE_TO_SQLGLOT_DIALECT_LKUP.get(database_type)  # type: ignore[arg-type]
     if sqlglot_dialect is None:
+        if sql_access is enums.SQLAccess.UNRESTRICTED:
+            raise errors.SingleStatementSQLError(f"SQL checks are not supported for database type {database_type}.")
         raise errors.ReadOnlySQLError(f"Read-only checks are not supported for database type {database_type}.")
-    return ensure_read_only_sql(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
+    return ensure_allowed_sql(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect, sql_access=sql_access)
+
+
+def is_read_only_sql(sql_query: str, sqlglot_dialect: str) -> bool:
+    """Whether sql_query passes the read-only check, for code that has to treat such queries differently."""
+    try:
+        ensure_read_only_sql(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
+    except errors.ReadOnlySQLError:
+        return False
+    return True
