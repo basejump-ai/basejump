@@ -20,9 +20,10 @@ from sqlglot.tokens import TokenType
 
 from basejump.core.models import enums, errors
 
-# The longest SQL query, in characters, that may be run against a client database. It is far above any query the
-# LLM writes for a question, so a real query is never refused or cut. A longer one is rejected whole and the LLM is
-# told why, before the SQL is parsed: parsing time and memory grow with the length of the text.
+# The default longest SQL query, in characters, that may be run against a client database. It is far above any
+# query the LLM writes for a question, so a real query is never refused or cut. A longer one is rejected whole and
+# the LLM is told why, before the SQL is parsed: parsing time and memory grow with the length of the text. Callers
+# can pass their own limit (max_sql_query_chars); None means this one.
 MAX_SQL_QUERY_CHARS = 1_000_000
 
 # Root node types that are queries. Parenthesised queries (exp.Subquery) are unwrapped before this check.
@@ -225,20 +226,34 @@ def _is_snowflake_nextval(node: exp.Expr) -> bool:
     return False
 
 
-def ensure_sql_length(sql_query: str) -> None:
+def resolve_max_sql_query_chars(max_sql_query_chars: Optional[int] = None) -> int:
+    """The query length limit to apply: max_sql_query_chars, or MAX_SQL_QUERY_CHARS when it is None.
+
+    Raises ValueError unless it is None or a positive integer (a bool is not one). There is no way to turn the limit
+    off: a caller that needs longer queries passes a larger number.
+    """
+    if max_sql_query_chars is None:
+        return MAX_SQL_QUERY_CHARS
+    if isinstance(max_sql_query_chars, bool) or not isinstance(max_sql_query_chars, int) or max_sql_query_chars < 1:
+        raise ValueError(f"max_sql_query_chars must be a positive integer or None, not {max_sql_query_chars!r}")
+    return max_sql_query_chars
+
+
+def ensure_sql_length(sql_query: str, max_sql_query_chars: Optional[int] = None) -> None:
     """Raise errors.SQLQueryTooLongError, which is a ReadOnlySQLError, if sql_query is longer than
-    MAX_SQL_QUERY_CHARS. Applies whether or not the read-only protection is on."""
-    if len(sql_query) > MAX_SQL_QUERY_CHARS:
-        raise errors.SQLQueryTooLongError(length=len(sql_query), max_length=MAX_SQL_QUERY_CHARS)
+    max_sql_query_chars (MAX_SQL_QUERY_CHARS when None). Applies whether or not the read-only protection is on."""
+    max_length = resolve_max_sql_query_chars(max_sql_query_chars)
+    if len(sql_query) > max_length:
+        raise errors.SQLQueryTooLongError(length=len(sql_query), max_length=max_length)
 
 
-def ensure_read_only_sql(sql_query: str, sqlglot_dialect: str) -> exp.Expr:
+def ensure_read_only_sql(sql_query: str, sqlglot_dialect: str, max_sql_query_chars: Optional[int] = None) -> exp.Expr:
     """Raise errors.ReadOnlySQLError unless sql_query is exactly one read-only query.
 
-    A query longer than MAX_SQL_QUERY_CHARS raises errors.SQLQueryTooLongError, which is a ReadOnlySQLError, without
-    being parsed. Returns the parsed query so callers can reuse it.
+    A query longer than max_sql_query_chars (MAX_SQL_QUERY_CHARS when None) raises errors.SQLQueryTooLongError, which
+    is a ReadOnlySQLError, without being parsed. Returns the parsed query so callers can reuse it.
     """
-    ensure_sql_length(sql_query=sql_query)
+    ensure_sql_length(sql_query=sql_query, max_sql_query_chars=max_sql_query_chars)
     _check_comments(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
     statements = _parse(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
     if not statements:
@@ -264,12 +279,18 @@ def ensure_read_only_sql(sql_query: str, sqlglot_dialect: str) -> exp.Expr:
     return statement
 
 
-def ensure_read_only_client_sql(sql_query: str, database_type: Optional[enums.DatabaseType]) -> exp.Expr:
+def ensure_read_only_client_sql(
+    sql_query: str, database_type: Optional[enums.DatabaseType], max_sql_query_chars: Optional[int] = None
+) -> exp.Expr:
     """Raise errors.ReadOnlySQLError unless sql_query is exactly one read-only query for this database type."""
-    return ensure_allowed_client_sql(sql_query=sql_query, database_type=database_type)
+    return ensure_allowed_client_sql(
+        sql_query=sql_query, database_type=database_type, max_sql_query_chars=max_sql_query_chars
+    )
 
 
-def ensure_single_statement_sql(sql_query: str, sqlglot_dialect: str) -> exp.Expr:
+def ensure_single_statement_sql(
+    sql_query: str, sqlglot_dialect: str, max_sql_query_chars: Optional[int] = None
+) -> exp.Expr:
     """Raise errors.SingleStatementSQLError unless sql_query is exactly one statement, of any kind.
 
     The check used when the read-only protection is turned off. The length limit, the MySQL comment check (so the
@@ -280,7 +301,7 @@ def ensure_single_statement_sql(sql_query: str, sqlglot_dialect: str) -> exp.Exp
     single statement can still run others itself, such as a procedure call or a Postgres DO block. Returns the
     parsed statement.
     """
-    ensure_sql_length(sql_query=sql_query)
+    ensure_sql_length(sql_query=sql_query, max_sql_query_chars=max_sql_query_chars)
     try:
         _check_comments(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
         statements = _parse(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
@@ -307,23 +328,32 @@ def _check_sql_access(sql_access: enums.SQLAccess) -> None:
 
 
 def ensure_allowed_sql(
-    sql_query: str, sqlglot_dialect: str, sql_access: enums.SQLAccess = enums.SQLAccess.READ_ONLY
+    sql_query: str,
+    sqlglot_dialect: str,
+    sql_access: enums.SQLAccess = enums.SQLAccess.READ_ONLY,
+    max_sql_query_chars: Optional[int] = None,
 ) -> exp.Expr:
     """Raise errors.ReadOnlySQLError unless sql_query may be run with this access.
 
     READ_ONLY (the default) is ensure_read_only_sql. UNRESTRICTED is ensure_single_statement_sql, which raises
-    errors.SingleStatementSQLError, a ReadOnlySQLError. The length limit applies to both.
+    errors.SingleStatementSQLError, a ReadOnlySQLError. The length limit, max_sql_query_chars (MAX_SQL_QUERY_CHARS
+    when None), applies to both.
     """
     _check_sql_access(sql_access)
     if sql_access is enums.SQLAccess.READ_ONLY:
-        return ensure_read_only_sql(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
-    return ensure_single_statement_sql(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
+        return ensure_read_only_sql(
+            sql_query=sql_query, sqlglot_dialect=sqlglot_dialect, max_sql_query_chars=max_sql_query_chars
+        )
+    return ensure_single_statement_sql(
+        sql_query=sql_query, sqlglot_dialect=sqlglot_dialect, max_sql_query_chars=max_sql_query_chars
+    )
 
 
 def ensure_allowed_client_sql(
     sql_query: str,
     database_type: Optional[enums.DatabaseType],
     sql_access: enums.SQLAccess = enums.SQLAccess.READ_ONLY,
+    max_sql_query_chars: Optional[int] = None,
 ) -> exp.Expr:
     """ensure_allowed_sql for this database type. A database type without a sqlglot dialect is rejected."""
     _check_sql_access(sql_access)
@@ -332,13 +362,20 @@ def ensure_allowed_client_sql(
         if sql_access is enums.SQLAccess.UNRESTRICTED:
             raise errors.SingleStatementSQLError(f"SQL checks are not supported for database type {database_type}.")
         raise errors.ReadOnlySQLError(f"Read-only checks are not supported for database type {database_type}.")
-    return ensure_allowed_sql(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect, sql_access=sql_access)
+    return ensure_allowed_sql(
+        sql_query=sql_query,
+        sqlglot_dialect=sqlglot_dialect,
+        sql_access=sql_access,
+        max_sql_query_chars=max_sql_query_chars,
+    )
 
 
-def is_read_only_sql(sql_query: str, sqlglot_dialect: str) -> bool:
+def is_read_only_sql(sql_query: str, sqlglot_dialect: str, max_sql_query_chars: Optional[int] = None) -> bool:
     """Whether sql_query passes the read-only check, for code that has to treat such queries differently."""
     try:
-        ensure_read_only_sql(sql_query=sql_query, sqlglot_dialect=sqlglot_dialect)
+        ensure_read_only_sql(
+            sql_query=sql_query, sqlglot_dialect=sqlglot_dialect, max_sql_query_chars=max_sql_query_chars
+        )
     except errors.ReadOnlySQLError:
         return False
     return True

@@ -13,6 +13,7 @@ from llama_index.core.tools.types import AsyncBaseTool
 
 from basejump.core.common.config.logconfig import set_logging
 from basejump.core.database import auth
+from basejump.core.database.client import read_only
 from basejump.core.database.crud import (
     crud_chat,
     crud_connection,
@@ -44,6 +45,8 @@ class DataChatAgent(ChatAgent):
 
     # What the agent's SQL may do on the client databases; read-only unless the calling code passes otherwise
     sql_access: enums.SQLAccess = enums.SQLAccess.READ_ONLY
+    # The longest SQL query the agent may run, in characters; None is read_only.MAX_SQL_QUERY_CHARS
+    max_sql_query_chars: Optional[int] = None
 
     def __init__(
         self,
@@ -64,12 +67,17 @@ class DataChatAgent(ChatAgent):
         use_sql_examples: bool = True,
         sql_checks: enums.SQLChecks = enums.SQLChecks.FULL,
         sql_access: enums.SQLAccess = enums.SQLAccess.READ_ONLY,
+        max_sql_query_chars: Optional[int] = None,
     ):
         """sql_access is what the agent's SQL may do on the client databases. Leave it at READ_ONLY unless the
         connections' database users only have the privileges the agent should use: UNRESTRICTED lets the agent run
-        any single statement those users may run, and commits it. See enums.SQLAccess."""
+        any single statement those users may run, and commits it. See enums.SQLAccess.
+
+        max_sql_query_chars is the longest SQL query, in characters, the agent may run: a positive integer, or None
+        for read_only.MAX_SQL_QUERY_CHARS (1,000,000). It applies with either access."""
         if not isinstance(sql_access, enums.SQLAccess):
             raise TypeError(f"sql_access must be an enums.SQLAccess member, not {sql_access!r}")
+        read_only.resolve_max_sql_query_chars(max_sql_query_chars)  # Raises ValueError for an invalid limit
         if sql_access is enums.SQLAccess.UNRESTRICTED:
             logger.warning(
                 "The data agent was built with the read-only protection off (SQLAccess.UNRESTRICTED): it can change "
@@ -106,6 +114,7 @@ will be ignored; using memory's chat history instead."""
         self.use_sql_examples = use_sql_examples
         self.sql_checks = sql_checks
         self.sql_access = sql_access
+        self.max_sql_query_chars = max_sql_query_chars
         self.conn_id = conn_id
         self.use_docs_tool = use_docs_tool
         if self.verbose:
@@ -170,6 +179,7 @@ will be ignored; using memory's chat history instead."""
                 use_docs=self.use_docs_tool,
                 sql_checks=self.sql_checks,
                 sql_access=self.sql_access,
+                max_sql_query_chars=self.max_sql_query_chars,
             )
             tools += await self._sql_tool.get_tools()
             if sql_tool_context.db_id in dbt_code_db_ids:
@@ -355,6 +365,7 @@ will be ignored; using memory's chat history instead."""
                     client_user=client_user,
                     visual_result=visual_result,
                     callback_manager=self.prompt_metadata.callback_manager,
+                    max_sql_query_chars=self.max_sql_query_chars,
                 )
             except errors.ReadOnlySQLError as e:
                 # Refreshes only re-run read-only queries, even for an agent allowed to change data, so a stored

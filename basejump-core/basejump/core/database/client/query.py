@@ -182,12 +182,15 @@ class ClientQueryRunner:
     # What the SQL may do. READ_ONLY (the default) runs one read-only query and never commits. UNRESTRICTED, which
     # only the calling code can choose, runs one statement of any kind and commits it when it succeeds.
     sql_access: enums.SQLAccess = enums.SQLAccess.READ_ONLY
+    # The query length limit; None is read_only.MAX_SQL_QUERY_CHARS
+    max_sql_query_chars: Optional[int] = None
 
     def __init__(
         self,
         client_conn_params: sch.SQLDBSchema,
         sql_query: str,
         sql_access: enums.SQLAccess = enums.SQLAccess.READ_ONLY,
+        max_sql_query_chars: Optional[int] = None,
     ):
         self.client_db = Connector.get_database_to_connect(conn_params=client_conn_params)
         self.client_conn_params = client_conn_params
@@ -196,6 +199,8 @@ class ClientQueryRunner:
         if not isinstance(sql_access, enums.SQLAccess):
             raise TypeError(f"sql_access must be an enums.SQLAccess member, not {sql_access!r}")
         self.sql_access = sql_access
+        read_only.resolve_max_sql_query_chars(max_sql_query_chars)  # Raises ValueError for an invalid limit
+        self.max_sql_query_chars = max_sql_query_chars
 
     def __enter__(self):
         return self
@@ -212,13 +217,16 @@ class ClientQueryRunner:
     @cached_property
     def sql_query(self):
         """Render the SQL query if any jinja is included, and reject it unless it is a single read-only query (or,
-        with the read-only protection turned off, a single statement).
+        with the read-only protection turned off, a single statement) within the length limit.
 
         Every execution path reads the SQL from here, so the text that is checked is the text that is run.
         """
         rendered = TableManager.render_query_jinja(jinja_str=self._sql_query, schemas=self.client_conn_params.schemas)
         read_only.ensure_allowed_client_sql(
-            sql_query=rendered, database_type=self.client_conn_params.database_type, sql_access=self.sql_access
+            sql_query=rendered,
+            database_type=self.client_conn_params.database_type,
+            sql_access=self.sql_access,
+            max_sql_query_chars=self.max_sql_query_chars,
         )
         return rendered
 
@@ -313,8 +321,14 @@ class ClientQueryRecorder(ClientQueryRunner):
         sql_query: str,
         callback_manager: Optional[CallbackManager] = None,
         sql_access: enums.SQLAccess = enums.SQLAccess.READ_ONLY,
+        max_sql_query_chars: Optional[int] = None,
     ):
-        super().__init__(sql_query=sql_query, client_conn_params=client_conn_params, sql_access=sql_access)
+        super().__init__(
+            sql_query=sql_query,
+            client_conn_params=client_conn_params,
+            sql_access=sql_access,
+            max_sql_query_chars=max_sql_query_chars,
+        )
         # The conversation's callback manager, so the metric formatting LLM call is recorded
         self.callback_manager = callback_manager
         self.client_id = client_id
