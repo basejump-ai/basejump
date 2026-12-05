@@ -82,6 +82,14 @@ The chat stops when the agent sends the same query a fifth time in a row, so a q
 The read-only check (unless turned off, below), the query length limit, timeouts, the repeated-query guard and strict
 verify mode apply in every mode. The verified SQL examples below are context, not a check, and have their own switch.
 
+The query length limit rejects a longer query whole, before it is parsed, and tells the agent the limit. It is
+1,000,000 characters unless the code that builds the agent passes its own, `DataChatAgent(max_sql_query_chars=...)`: a
+positive integer, or `None` for the default. Any other value (0, a negative number, a bool, a float, a string) raises
+`ValueError` when the agent is built. There is no way to turn the limit off; pass a larger number for longer queries,
+keeping in mind that parsing time and memory grow with the length. It applies whether or not the read-only protection
+is on, in the SQL tool and again in `ClientQueryRunner`, which also takes `max_sql_query_chars`, as do
+`refresh_result` and `refresh_results` (the semantic cache's refresh passes the agent's limit).
+
 #### Turning the read-only protection off
 By default the agent can only read: every statement must be a single read-only query, checked by the SQL tool and
 again by `ClientQueryRunner` just before it runs, and nothing is committed. The code that builds the agent can turn

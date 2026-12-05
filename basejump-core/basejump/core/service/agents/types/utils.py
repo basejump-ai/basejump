@@ -35,7 +35,10 @@ async def refresh_result(
     # HACK: Fix this
     commit: bool = True,
     callback_manager: Optional[CallbackManager] = None,
+    max_sql_query_chars: Optional[int] = None,
 ) -> Optional[models.ResultHistory]:
+    """Re-run a stored result's SQL and store the new result. max_sql_query_chars is the query length limit, as
+    for the agent; None is read_only.MAX_SQL_QUERY_CHARS."""
     db_conn = await crud_connection.get_db_conn_from_id(db=db, conn_id=result.result_conn_id)
     if not db_conn:
         logger.warning("Missing db conn")
@@ -57,6 +60,7 @@ async def refresh_result(
         small_model_info=service_context.small_model_info,
         result_store=result_store,
         callback_manager=callback_manager,
+        max_sql_query_chars=max_sql_query_chars,
     ) as query_recorder:
         query_result = await query_recorder.astore_query_result()
     if not isinstance(query_result, sch.QueryResult):
@@ -171,6 +175,7 @@ async def refresh_results(
     client_user: sch.ClientUserInfo,
     visual_result: Optional[models.VisualResultHistory] = None,
     callback_manager: Optional[CallbackManager] = None,
+    max_sql_query_chars: Optional[int] = None,
 ) -> sch.QueryResult:
     """Refreshes results for both visual and SQL sources"""
     await refresh_result(
@@ -181,6 +186,7 @@ async def refresh_results(
         client_user=client_user,
         commit=False,
         callback_manager=callback_manager,
+        max_sql_query_chars=max_sql_query_chars,
     )
     result_manager = result_store.get_result_manager(result.result_file_path)
     file_gen_func = result_manager.get_stream_result_generator()

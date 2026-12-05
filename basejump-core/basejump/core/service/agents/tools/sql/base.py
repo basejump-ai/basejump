@@ -1,5 +1,7 @@
 """An agent tool for running SQL queries as well as other functions for managing the query results"""
 
+from typing import Optional
+
 from llama_index.core.llms.function_calling import FunctionCallingLLM
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,6 +30,7 @@ class SQLTool(BaseTool):
         use_docs: bool = False,
         sql_checks: enums.SQLChecks = enums.SQLChecks.FULL,
         sql_access: enums.SQLAccess = enums.SQLAccess.READ_ONLY,
+        max_sql_query_chars: Optional[int] = None,
     ):
         # Set variables
         self.db = db
@@ -61,6 +64,7 @@ class SQLTool(BaseTool):
             use_docs=use_docs,
             sql_checks=sql_checks,
             sql_access=sql_access,
+            max_sql_query_chars=max_sql_query_chars,
         )
 
     async def get_tools(self):

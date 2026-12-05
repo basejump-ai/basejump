@@ -47,6 +47,8 @@ class SQLRunnerTool(BaseTool):
     # What the agent's SQL may do on the client database (see enums.SQLAccess). Set only by the code that builds the
     # tool: run_sql takes nothing but the SQL, so the model cannot change it.
     sql_access: enums.SQLAccess = enums.SQLAccess.READ_ONLY
+    # The query length limit; None is read_only.MAX_SQL_QUERY_CHARS. Set only by the code that builds the tool.
+    max_sql_query_chars: Optional[int] = None
 
     def __init__(
         self,
@@ -62,9 +64,11 @@ class SQLRunnerTool(BaseTool):
         use_docs: bool = False,
         sql_checks: enums.SQLChecks = enums.SQLChecks.FULL,
         sql_access: enums.SQLAccess = enums.SQLAccess.READ_ONLY,
+        max_sql_query_chars: Optional[int] = None,
     ):
         if not isinstance(sql_access, enums.SQLAccess):
             raise TypeError(f"sql_access must be an enums.SQLAccess member, not {sql_access!r}")
+        read_only.resolve_max_sql_query_chars(max_sql_query_chars)  # Raises ValueError for an invalid limit
         # Set passed variables
         self.db = db
         self.service_context = sql_tool_context.service_context
@@ -83,6 +87,7 @@ class SQLRunnerTool(BaseTool):
         self.use_docs = use_docs
         self.sql_checks = sql_checks
         self.sql_access = sql_access
+        self.max_sql_query_chars = max_sql_query_chars
 
         # Set variables
         self.sqlglot_dialect = enums.DB_TYPE_TO_SQLGLOT_DIALECT_LKUP[self.client_conn_params.database_type]
@@ -237,7 +242,11 @@ After reviewing, run this tool again to run your original or updated SQL query."
             rendered_sql_query = TableManager.render_query_jinja(jinja_str=sql_query, schemas=self.schemas)
         except Exception:
             return False
-        return read_only.is_read_only_sql(sql_query=rendered_sql_query, sqlglot_dialect=self.sqlglot_dialect)
+        return read_only.is_read_only_sql(
+            sql_query=rendered_sql_query,
+            sqlglot_dialect=self.sqlglot_dialect,
+            max_sql_query_chars=self.max_sql_query_chars,
+        )
 
     async def _verify_sql_query(self, sql_query: str) -> Optional[str]:
         """Return feedback for the LLM instead of running the query, or None to run it.
@@ -303,7 +312,10 @@ After reviewing, run this tool again to run your original or updated SQL query."
             return None
         try:
             read_only.ensure_allowed_sql(
-                sql_query=rendered_sql_query, sqlglot_dialect=self.sqlglot_dialect, sql_access=self.sql_access
+                sql_query=rendered_sql_query,
+                sqlglot_dialect=self.sqlglot_dialect,
+                sql_access=self.sql_access,
+                max_sql_query_chars=self.max_sql_query_chars,
             )
         except errors.ReadOnlySQLError as e:
             logger.error("Rejected SQL query that is not read-only: %s", str(e))
@@ -399,6 +411,7 @@ Connection timed out. Please try again."""
             result_store=self.result_store,
             callback_manager=self.prompt_metadata.callback_manager,
             sql_access=self.sql_access,
+            max_sql_query_chars=self.max_sql_query_chars,
         ) as query_recorder:
             logger.info(running_query_msg)
             query_result = await query_recorder.astore_query_result()
