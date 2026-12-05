@@ -101,6 +101,23 @@ class SQLQueryTooLongError(ReadOnlySQLError):
         Exception.__init__(self, SQL_QUERY_TOO_LONG_ERROR.format(length=length, max_length=max_length))
 
 
+SINGLE_STATEMENT_SQL_ERROR = """Only a single SQL statement can be run at a time. {reason} Send one statement \
+per call."""
+
+
+class SingleStatementSQLError(ReadOnlySQLError):
+    """Raised, when the read-only protection is turned off (enums.SQLAccess.UNRESTRICTED), for SQL that is not
+    exactly one statement that may be run on its own.
+
+    It is a ReadOnlySQLError so that everything that refuses to run rejected SQL, and reports the rejection to the
+    LLM, treats it the same way.
+    """
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        Exception.__init__(self, SINGLE_STATEMENT_SQL_ERROR.format(reason=reason))
+
+
 class NoRelevantTables(Exception):
     pass
 

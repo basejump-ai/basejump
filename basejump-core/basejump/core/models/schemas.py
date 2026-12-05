@@ -411,6 +411,15 @@ class QueryResult(QueryResultBase, QueryResultRows):
     message_query_result: Optional[MessageQueryResult] = None
 
 
+class StatementResult(BaseModel):
+    """A statement that returned no rows (an INSERT, UPDATE, DELETE or DDL statement without RETURNING), which
+    can only run when the read-only protection is off. Nothing is stored for it."""
+
+    sql_query: str
+    # As the driver reports it; None when the driver does not know
+    rows_affected: Optional[int] = None
+
+
 class QueryResultDF(QueryResultBase, QueryResultRows):
     output_df: pd.DataFrame
     preview_output_df: pd.DataFrame

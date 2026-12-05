@@ -79,8 +79,43 @@ The chat stops when the agent sends the same query a fifth time in a row, so a q
 - `NONE`: the query runs as the model wrote it. Names the database only finds spelled exactly are not quoted for
   it, so getting them right is up to the model.
 
-The read-only check, the query length limit, timeouts, the repeated-query guard and strict verify mode apply in every
-mode. The verified SQL examples below are context, not a check, and have their own switch.
+The read-only check (unless turned off, below), the query length limit, timeouts, the repeated-query guard and strict
+verify mode apply in every mode. The verified SQL examples below are context, not a check, and have their own switch.
+
+#### Turning the read-only protection off
+By default the agent can only read: every statement must be a single read-only query, checked by the SQL tool and
+again by `ClientQueryRunner` just before it runs, and nothing is committed. The code that builds the agent can turn
+this off with `DataChatAgent(sql_access=enums.SQLAccess.UNRESTRICTED)` (the default is `SQLAccess.READ_ONLY`).
+
+**Risk:** with `UNRESTRICTED` the agent can change or delete data, and change the schema or grants, with whatever
+rights the database user of each connection has, and each statement that succeeds is committed. The model decides
+what to run from the chat, so anyone who can chat with the agent can ask it to. The real control is then that
+database user's privileges: give it only the rights the agent should use. A warning is logged each time an agent is
+built this way. Only Python code can set it: the tool takes nothing but the SQL, so the model, a prompt or anything a
+user types cannot change it, and there is no environment variable or API field for it. Whether to offer it to end
+users is a decision for the API that builds the agent.
+
+With `UNRESTRICTED`:
+- One statement per call still: more than one, SQL that doesn't parse, and transaction control (`BEGIN`, `COMMIT`,
+  `ROLLBACK`, best effort) are rejected. A single statement can still run others itself (a procedure call, a
+  Postgres `DO` block). The MySQL comment checks still apply, so the statement that was counted is the one MySQL runs.
+- A statement that succeeds is committed on its connection; one that fails, times out or is cancelled before the
+  commit is rolled back. Postgres, Redshift, SQL Server, Snowflake and MySQL (InnoDB) roll back an uncommitted
+  write, which is why read-only mode never commits. DDL is committed by MySQL and Snowflake as it runs, writes to
+  non-transactional MySQL tables (MyISAM) persist at once, and Athena has no transactions, so there a statement's
+  effects persist even if it later fails or times out. Statements that can't run in a transaction (Postgres `VACUUM`,
+  `CREATE INDEX CONCURRENTLY`, `CREATE DATABASE`) fail.
+- The sql-ground checks and the filter value check (`sql_checks`) only analyse queries. They still run on a
+  read-only query; a statement that isn't one (INSERT, UPDATE, DELETE, DDL, or a SELECT that calls a function with
+  side effects) runs without them, and the database's own error comes back if it is wrong.
+- A statement that returns no rows stores nothing: the agent is told it ran and how many rows it affected, and there
+  is no result to show, chart or refresh. Rows it returns (`RETURNING`) are stored like a query's.
+- Refreshing a stored result (`refresh_result`, and the semantic cache's refresh of an answer older than a day)
+  always runs read-only, so a stored statement that changes data is never repeated; a cached answer whose SQL isn't
+  read-only is answered again instead. The SQL tool's own sampling and filter value queries are read-only too.
+- Strict verify mode, timeouts, the length limit and the repeated-query guard still apply. MySQL's server-side time
+  limit (`max_execution_time`) only covers SELECT statements; writes are still cancelled from the client.
+- The tool's description tells the model that it can change data and that a statement is committed.
 
 ### Verified SQL queries
 SQL queries that users marked as correct are stored with their prompts in the semantic cache of the client and
