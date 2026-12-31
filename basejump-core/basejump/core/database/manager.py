@@ -312,7 +312,7 @@ class TableManager:
     def format_table_info(table: sch.SQLTable) -> str:
         # Create a dictionary
         table_dict = table.dict(exclude_none=True, exclude_defaults=True, exclude={"primary_key"})
-        # NOTE: Calling this description instead. Don't want to add if it doesn't exist
+        # Include both user context and the database comment when available.
         table_dict["table_name"] = table_dict["full_table_name"]
         table_dict.pop("full_table_name", None)
         table_dict.pop("tbl_uuid", None)
@@ -320,12 +320,11 @@ class TableManager:
         table_dict.pop("table_schema", None)
         table_dict.pop("ignore", None)
         table_dict.pop("table_schema_rendered", None)
-        try:
-            table_dict["description"] = table_dict.pop("context_str", None)
-            if not table_dict["description"]:
-                del table_dict["description"]
-        except KeyError:
-            logger.debug("No description defined for table")
+        context = table_dict.pop("context_str", None)
+        description = table_dict.pop("description", None)
+        descriptions = list(dict.fromkeys(part for part in (context, description) if part))
+        if descriptions:
+            table_dict["description"] = "\n".join(descriptions)
         try:
             table_dict["primary_keys"] = table_dict.pop("primary_keys")
             if not table_dict["primary_keys"]:
